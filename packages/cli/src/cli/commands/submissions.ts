@@ -377,6 +377,7 @@ function inboxCommands(): Command[] {
           from: who(submission), files: submission.files.length || "", received: submission.createdAt,
         })), ["id", "form", "status", "env", "from", "files", "received"]));
         console.log(chalk.gray(`${result.matching} matching${result.nextCursor ? ` · more with --cursor ${result.nextCursor}` : ""}`));
+        if (!opts.env) console.log(chalk.gray("Live submissions only. Add --env test, dev or preview to see the others."));
       }));
 
   const show = withCommonOptions(new Command("show"))
@@ -401,12 +402,13 @@ function inboxCommands(): Command[] {
       (result) => console.log(`Saved ${result.bytes} bytes to ${result.path}.`)));
 
   const stats = withCommonOptions(new Command("stats"))
-    .description("Count submissions per form and folder")
-    .addHelpText("after", "\nExample: atmyapp submissions stats --json")
+    .description("Count live submissions per form and folder")
+    .addHelpText("after", "\nCounts live submissions only: test, dev and preview ones are left out (list them with 'submissions ls --env <env>').\n\nExample: atmyapp submissions stats --json")
     .action((opts: CommonOptions) => runAction(opts, () => submissionStats(connect(opts).api), (result) => {
       console.log(table(result.types.map((entry) => ({
         form: entry.type, inbox: entry.counts.inbox, unread: entry.counts.unread, spam: entry.counts.spam, last: entry.lastCreatedAt,
       })), ["form", "inbox", "unread", "spam", "last"]));
+      console.log(chalk.gray("Live submissions only. List test, dev or preview ones with 'atmyapp submissions ls --env <env>'."));
     }));
 
   const exportCommand = withFilters(withCommonOptions(new Command("export")), { env: false })

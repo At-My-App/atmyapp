@@ -101,8 +101,18 @@ export async function listOrganizations(api: ApiClient, options: { canCreate?: b
 }
 
 export async function creationDestinations(api: ApiClient) {
+  return (await creationAccess(api)).destinations;
+}
+
+/** Where this login may create projects, and its own organisations where creating is turned off. */
+export async function creationAccess(api: ApiClient) {
   const raw = await api.cliAuth("GET", "project-creation", { signal: timeout() }).catch(unsupported);
-  return read(z.object({ destinations: z.array(destinationSchema) }), raw, "project creation").destinations;
+  const result = read(z.object({
+    destinations: z.array(destinationSchema),
+    // Servers from December 2026.
+    unavailable: z.array(z.object({ id: z.string(), name: z.string(), reason: z.string() })).optional(),
+  }), raw, "project creation");
+  return { destinations: result.destinations, unavailable: result.unavailable ?? [] };
 }
 
 /** The same request ID for the same project, so a retried create returns the first one. */
@@ -129,10 +139,21 @@ export async function createProject(
 ): Promise<z.infer<typeof projectCreateSchema>> {
   const name = input.name.trim();
   if (!name) throw new CliError("invalid_name", "Give the project a name.", { exitCode: EXIT.usage });
-  const destinations = await creationDestinations(api);
+  const { destinations, unavailable } = await creationAccess(api);
   const wanted = input.org.trim().toLowerCase();
-  const organization = destinations.find((destination) => destination.id === input.org.trim()) ??
-    destinations.find((destination) => destination.name.toLowerCase() === wanted);
+  const named = <T extends { id: string; name: string }>(list: T[]) =>
+    list.find((entry) => entry.id === input.org.trim()) ?? list.find((entry) => entry.name.toLowerCase() === wanted);
+  const organization = named(destinations);
+  const disabled = organization ? undefined : named(unavailable);
+  if (disabled) {
+    throw new CliError("creation_disabled", `Creating projects isn't turned on for ${disabled.name}.`, {
+      exitCode: EXIT.usage,
+      details: { organization: { id: disabled.id, name: disabled.name } },
+      fix: destinations.length
+        ? `Contact AtMyApp to turn it on, or create the project in another organisation ('atmyapp orgs ls --can-create').`
+        : "Contact AtMyApp to turn on project creation for your organisation.",
+    });
+  }
   if (!organization) {
     throw new CliError("organization_not_found", `You can't create projects in '${input.org}' with this login.`, {
       exitCode: EXIT.usage,

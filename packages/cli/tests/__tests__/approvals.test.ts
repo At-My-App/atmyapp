@@ -169,6 +169,27 @@ describe("approval options", () => {
     expect(plain.options.map((option) => option.long)).toEqual(expect.arrayContaining(["--no-wait", "--approval-timeout"]));
   });
 
+  it("refuses --wait together with --no-wait instead of letting the last one win", async () => {
+    let ran = false;
+    const root = new Command("atmyapp").exitOverride();
+    root.addCommand(
+      new Command("deploy").option("--json").option("--token <token>").option("--wait").exitOverride().action(() => void (ran = true)),
+    );
+    withApprovalOptions(root);
+    const stderr = jest.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await expect(root.parseAsync(["node", "atmyapp", "deploy", "--wait", "--no-wait"])).rejects.toMatchObject({
+        code: "conflicting_options",
+        exitCode: EXIT.usage,
+      });
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(ran).toBe(false);
+    await root.parseAsync(["node", "atmyapp", "deploy", "--no-wait"]);
+    expect(ran).toBe(true);
+  });
+
   it("names the command to run again, without --no-wait", () => {
     expect(resumeCommand(["domains", "rm", "www.example.com", "--yes", "--no-wait"])).toBe("atmyapp domains rm www.example.com --yes");
     expect(resumeCommand(["stage", "commit", "-m", "Spring menu"])).toBe("atmyapp stage commit -m 'Spring menu'");

@@ -75,15 +75,45 @@ export function suggestedClearFromPlan(
   };
 }
 
-/** Anything that changes or hides stored content needs an explicit yes. */
+/** Schema changes the planner itself calls incompatible, such as turning localization on. */
+export function incompatibleChanges(plan: RemoteMigrationPlan) {
+  return (plan.changes ?? []).filter((change) => change.compatibility === "incompatible");
+}
+
+/** Anything that changes or hides stored content, or that the planner calls incompatible, needs an explicit yes. */
 export function planNeedsConfirmation(plan: RemoteMigrationPlan): boolean {
   return (
+    incompatibleChanges(plan).length > 0 ||
     plan.effects.changedResources.length > 0 ||
     plan.destructive.removedCollections.length > 0 ||
     plan.destructive.removedContentFiles.length > 0 ||
     plan.destructive.retainedColumns.length > 0 ||
     plan.content.introduced.length > 0
   );
+}
+
+const CHANGE_TEXT: Record<string, string> = {
+  definition_added: "added",
+  definition_removed: "removed",
+  definition_kind_changed: "changes kind",
+  definition_path_changed: "changes its storage path",
+  definition_localize_changed: "changes whether it is translatable",
+  field_added: "added",
+  field_removed: "removed",
+  field_renamed: "renamed",
+  field_type_changed: "changes type",
+  field_requirement_changed: "changes whether it is required",
+  field_constraint_changed: "changes its limits",
+  field_unique_changed: "changes whether it must be unique",
+  field_localize_changed: "changes whether it is translatable",
+  localization_changed: "Localization settings change",
+};
+
+/** One schema change for people, such as "posts.title: changes type (incompatible)". */
+export function describeSchemaChange(change: RemoteMigrationPlan["changes"][number]): string {
+  const what = CHANGE_TEXT[change.kind] ?? change.kind.replace(/_/g, " ");
+  const subject = change.kind === "localization_changed" ? "" : `${change.definitionName}${change.fieldPath ? "." + change.fieldPath : ""}: `;
+  return `${subject}${what}${change.compatibility === "incompatible" ? " (incompatible)" : ""}`;
 }
 
 export function logMigrationPlan(plan: RemoteMigrationPlan, logger: Logger) {
@@ -94,7 +124,10 @@ export function logMigrationPlan(plan: RemoteMigrationPlan, logger: Logger) {
     logger.info("  No schema or content changes.");
     return;
   }
+  for (const change of plan.changes ?? []) logger.info(`  - ${describeSchemaChange(change)}`);
   for (const action of plan.actions) logger.info(`  - ${action.message}`);
+  if (!plan.changes?.length && !plan.actions.length)
+    logger.info("  Schema details change (descriptions, labels or defaults); stored content is not affected.");
   const changed = plan.effects.changedResources.length;
   if (changed)
     logger.info(

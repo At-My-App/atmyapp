@@ -20,6 +20,7 @@ src/
   components/
     JokeCard.astro
   data/
+    content.ts
     jokes.ts
   layouts/
     BaseLayout.astro
@@ -45,7 +46,7 @@ The sample schema contains:
 - `siteSettings`, a document for site-level copy
 - `jokes`, a collection for joke cards
 
-Local sample data lives in `src/data/jokes.ts`. Once your AtMyApp project has data, replace that file with calls to `@atmyapp/core` or your preferred AtMyApp data-loading pattern.
+`src/data/content.ts` reads `siteSettings` and `jokes` from AtMyApp when `ATMYAPP_API_URL` and `ATMYAPP_API_KEY` are set, and uses the samples in `src/data/jokes.ts` otherwise, so the starter builds before you connect it. A document you haven't published yet uses the defaults from `atmyapp.schema.ts`.
 
 ## Environment
 

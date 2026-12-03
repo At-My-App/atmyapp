@@ -3,9 +3,10 @@ export interface Joke {
   setup: string;
   punchline: string;
   image?: string;
-  publishedAt: string;
+  publishedAt?: string;
 }
 
+/** Sample content, used until the site is connected to AtMyApp (see ./content.ts). */
 export const siteSettings = {
   title: "Joke of the Day",
   description: "A tiny static Astro site with an AtMyApp-ready content model.",
@@ -33,4 +34,3 @@ export const jokes: Joke[] = [
   },
 ];
 
-export const todaysJoke = jokes[0];

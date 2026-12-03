@@ -40,8 +40,17 @@ function locale(value: string): string {
   return value.trim();
 }
 
-export async function localization(api: ApiClient): Promise<Localization> {
-  return read(localizationSchema, await api.json("GET", "localization", { signal: timeout() }), "localization");
+/** The project's languages, or null before they are set up. */
+export async function localization(api: ApiClient): Promise<Localization | null> {
+  const raw = await api.json("GET", "localization", { signal: timeout() });
+  return raw === null || raw === undefined ? null : read(localizationSchema, raw, "localization");
+}
+
+export function requireLocalization(current: Localization | null): Localization {
+  if (current) return current;
+  throw new CliError("localization_not_configured", "This project has no languages set up yet.", {
+    exitCode: EXIT.usage, fix: "Add the first one with its default: 'atmyapp locales add pl --default en'.",
+  });
 }
 
 /** The server's refusals, with what to do about them. */
@@ -57,7 +66,7 @@ function localeError(error: unknown): never {
       throw new CliError("default_locale", "That's the default language.", { exitCode: EXIT.usage, fix: "Choose another default first with 'atmyapp locales default <code>'." });
     }
     if (/LOCALIZATION_NOT_CONFIGURED/.test(message)) {
-      throw new CliError("localization_not_configured", "This project has no languages set up yet.", { fix: "Set them up once in the dashboard: Settings → Languages." });
+      throw new CliError("localization_not_configured", "This project has no languages set up yet.", { exitCode: EXIT.usage, fix: "Add the first one with its default: 'atmyapp locales add pl --default en'." });
     }
     if (/draft/i.test(message) && error.status === 409) {
       throw new CliError("pending_drafts", message, { exitCode: EXIT.conflict, details: error.details, fix: "Publish or discard the open drafts first ('atmyapp stage ls')." });
@@ -68,10 +77,28 @@ function localeError(error: unknown): never {
 
 export const localeChangeSchema = z.object({ locale: z.string(), unchanged: z.boolean(), localization: z.unknown() });
 
-/** Adds a language; safe to run twice. */
-export async function addLocale(api: ApiClient, code: string) {
+/**
+ * Adds a language; safe to run twice. The first language also sets up
+ * localization, which needs the default (source) language: `defaultLocale`.
+ */
+export async function addLocale(api: ApiClient, code: string, options: { defaultLocale?: string } = {}) {
   const wanted = locale(code);
-  const current = await localization(api);
+  const loaded = await localization(api);
+  if (!loaded) {
+    if (!options.defaultLocale)
+      throw new CliError("default_locale_required", "This project has no languages yet, so the first one needs the language content is written in.", {
+        exitCode: EXIT.usage, fix: `Run 'atmyapp locales add ${wanted} --default en' with your content's language.`,
+      });
+    const source = locale(options.defaultLocale);
+    const supportedLocales = [...new Set([source, wanted])];
+    const result = await api.json("PUT", "localization", { body: { defaultLocale: source, supportedLocales }, signal: timeout() }).catch(localeError);
+    return { locale: wanted, unchanged: false, localization: result };
+  }
+  const current = loaded;
+  if (options.defaultLocale && current.defaultLocale.toLowerCase() !== locale(options.defaultLocale).toLowerCase())
+    throw new CliError("invalid_options", `The default language is already ${current.defaultLocale}.`, {
+      exitCode: EXIT.usage, fix: `Change it with 'atmyapp locales default <code>'.`,
+    });
   if (current.supportedLocales.some((existing) => existing.toLowerCase() === wanted.toLowerCase())) {
     return { locale: wanted, unchanged: true, localization: current };
   }
@@ -81,7 +108,7 @@ export async function addLocale(api: ApiClient, code: string) {
 
 export async function setDefaultLocale(api: ApiClient, code: string) {
   const wanted = locale(code);
-  const current = await localization(api);
+  const current = requireLocalization(await localization(api));
   if (current.defaultLocale.toLowerCase() === wanted.toLowerCase()) return { locale: wanted, unchanged: true, localization: current };
   if (!current.supportedLocales.some((existing) => existing.toLowerCase() === wanted.toLowerCase())) {
     throw new CliError("locale_not_supported", `${wanted} isn't one of this project's languages.`, { exitCode: EXIT.usage, fix: `Add it first with 'atmyapp locales add ${wanted}'.` });
@@ -104,14 +131,25 @@ export const localeRemoveSchema = z.object({
 export async function removeLocale(
   api: ApiClient,
   code: string,
-  options: { wait?: boolean; timeoutMs?: number; ifExists?: boolean; pause?: (ms: number) => Promise<unknown>; onProgress?: (status: string) => void },
+  options: {
+    wait?: boolean; timeoutMs?: number; ifExists?: boolean; pause?: (ms: number) => Promise<unknown>; onProgress?: (status: string) => void;
+    /** Asked only once the language can be removed. */
+    confirm?: () => Promise<void>;
+  },
 ): Promise<z.infer<typeof localeRemoveSchema>> {
   const wanted = locale(code);
   const current = await localization(api);
-  if (!current.supportedLocales.some((existing) => existing.toLowerCase() === wanted.toLowerCase())) {
+  if (!current?.supportedLocales.some((existing) => existing.toLowerCase() === wanted.toLowerCase())) {
     if (options.ifExists) return { locale: wanted, removed: false, job: null };
-    throw new CliError("locale_not_supported", `${wanted} isn't one of this project's languages.`, { details: { locales: current.supportedLocales } });
+    throw new CliError("locale_not_supported", `${wanted} isn't one of this project's languages.`, {
+      exitCode: EXIT.usage, details: { locales: current?.supportedLocales ?? [] },
+    });
   }
+  if (current.defaultLocale.toLowerCase() === wanted.toLowerCase())
+    throw new CliError("default_locale", `${wanted} is the default language, which can't be removed.`, {
+      exitCode: EXIT.usage, fix: "Choose another default first with 'atmyapp locales default <code>'.",
+    });
+  await options.confirm?.();
   let job = read(jobSchema, await api.json("DELETE", `localization/locales/${encodeURIComponent(wanted)}`, { signal: timeout() }).catch(localeError), "cleanup job");
   if (options.wait) job = await waitForCleanup(api, job, { ...options, locale: wanted });
   return { locale: wanted, removed: true, job };

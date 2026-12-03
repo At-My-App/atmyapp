@@ -73,7 +73,7 @@ type FakeItem = {
   desired: { type: "upsert" | "delete"; data?: unknown; value?: { valueId: string; encoding?: "utf-8" | "base64" } };
 };
 type FakeStatus = {
-  state: "saved" | "blocked" | "cancelled";
+  state: "saved" | "blocked" | "cancelled" | "retry_wait";
   receipt?: { sessionRevision: number; items: FakeItem[] };
   pollAfterMs: number;
   lastFailure?: { code: string; message: string };
@@ -92,6 +92,8 @@ export class FakeDraftApi {
   uploadedParts: number[] = [];
   interruptUploadAfter?: number;
   interrupt = false;
+  /** Every save keeps retrying after this failure. */
+  retrying?: { code: string; message: string };
   nextRevision = 0;
 
   readonly client = new ApiClient(
@@ -213,6 +215,11 @@ export class FakeDraftApi {
     }
     if (route === "staging/v2/submit") {
       if (this.saves.has(body.operationId)) return ok(this.saves.get(body.operationId));
+      if (this.retrying) {
+        const status: FakeStatus = { state: "retry_wait", pollAfterMs: 0, lastFailure: this.retrying };
+        this.saves.set(body.operationId, status);
+        return ok(status);
+      }
       const operations = body.operations as CompiledOperation[];
       this.writes.push(body);
       const changed = operations.map(({ operation, expectedVersion }) => {

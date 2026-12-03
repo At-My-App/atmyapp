@@ -10,6 +10,7 @@ import { viewValue } from "../../runtime/views";
 import { connect, printValue, runAction, table, withCommonOptions, type CommonOptions } from "../output";
 import { resolveView, VIEW_HELP, viewOption } from "./content";
 import * as fs from "fs";
+import { ENTRY_SYSTEM_FIELDS } from "../../runtime/fingerprint";
 import { addEntryDraftCommands } from "./entryDrafts";
 
 interface ListOptions extends CommonOptions {
@@ -32,6 +33,18 @@ function pickFields(data: Record<string, unknown>, fields: string[] | null): Rec
 function parseFields(fields?: string): string[] | null {
   const list = fields?.split(",").map((field) => field.trim()).filter(Boolean);
   return list?.length ? list : null;
+}
+
+/**
+ * Columns for `entries ls`: the requested fields, or the first fields any
+ * entry on the page has (optional fields included), without system fields.
+ */
+export function listColumns(entries: Array<{ data: Record<string, unknown> }>, fields: string[] | null, max = 5): string[] {
+  if (fields) return fields.filter((field) => field !== "id");
+  const columns = new Set<string>();
+  for (const entry of entries)
+    for (const key of Object.keys(entry.data)) if (!ENTRY_SYSTEM_FIELDS.has(key)) columns.add(key);
+  return [...columns].slice(0, max);
 }
 
 function lsCommand(): Command {
@@ -115,13 +128,7 @@ function lsCommand(): Command {
           };
         },
         (result) => {
-          const columns = parseFields(options.fields) ?? Object.keys(result.entries[0]?.data ?? {}).slice(0, 4);
-          console.log(
-            table(
-              result.entries.map((entry) => ({ id: entry.id, ...entry.data })),
-              ["id", ...columns],
-            ),
-          );
+          console.log(table(result.entries.map((entry) => ({ ...entry.data, id: entry.id })), ["id", ...listColumns(result.entries, parseFields(options.fields))]));
           console.log(chalk.gray(`\n${result.entries.length} of ${result.total}${result.nextCursor ? ` · next page: --cursor ${result.nextCursor}` : ""}`));
         },
       ),

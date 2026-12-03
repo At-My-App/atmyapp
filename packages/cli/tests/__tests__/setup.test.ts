@@ -6,6 +6,8 @@ import { EXIT } from "../../src/runtime/errors";
 import { addCodeSource, connectGithub } from "../../src/runtime/code";
 import { connectWebsite, createWebsite, listSecrets, removeEnv, removeSecret, secretValue, setEnv, setSecret } from "../../src/runtime/setup";
 import { addLocale, createForm, removeLocale } from "../../src/runtime/settings";
+import { storagePathLocales } from "../../src/runtime/content";
+import { listShareLinks } from "../../src/runtime/previewServers";
 
 const plain = (data: unknown, status = 200) => Response.json(data, { status });
 const ok = (data: unknown) => plain({ success: true, data });
@@ -112,6 +114,12 @@ describe("hosting setup (§5.5 4b)", () => {
     expect(calls.at(-1)!.body).toEqual({ env_overrides: { API_URL: "https://x", PUBLIC_URL: "https://example.com" } });
     expect(await setEnv(api, "STRIPE_KEY", { website: "Main", secret: true })).toMatchObject({ kind: "secret", unchanged: true });
     await expect(setEnv(api, "STRIPE_KEY=oops", { website: "Main", secret: true })).rejects.toMatchObject({ exitCode: EXIT.usage });
+    await expect(setEnv(api, "ATMYAPP_API_KEY=pk_mine", { website: "Main" })).rejects.toMatchObject({
+      code: "reserved_env", message: expect.stringContaining("set by AtMyApp"),
+    });
+    await expect(setEnv(api, "1BAD=x", { website: "Main" })).rejects.toMatchObject({
+      code: "invalid_argument", message: "'1BAD' is not a valid variable name.",
+    });
   });
 
   it("refuses to delete a secret in use unless --detach-all, and never takes a value from a flag", async () => {
@@ -228,6 +236,52 @@ describe("settings and forms (§5.5 4c, 4d)", () => {
     await expect(removeLocale(api, "de", { wait: true, pause: async () => undefined })).rejects.toMatchObject({
       code: "locale_cleanup_failed", exitCode: EXIT.error, details: { jobId: "job1" },
     });
+  });
+
+  it("sets up the first language with its default, and refuses removals it can't do before asking", async () => {
+    let settings: { defaultLocale: string; supportedLocales: string[] } | null = null;
+    const { api, calls } = fakeApi((call) => {
+      if (call.path === "localization" && call.method === "PUT") {
+        settings = call.body;
+        return ok(settings);
+      }
+      if (call.path === "localization") return ok(settings);
+      return ok({ id: "job1", status: "pending" });
+    });
+    await expect(addLocale(api, "pl")).rejects.toMatchObject({ code: "default_locale_required" });
+    expect(await addLocale(api, "pl", { defaultLocale: "en" })).toMatchObject({ unchanged: false });
+    expect(calls.find((call) => call.method === "PUT")?.body).toEqual({ defaultLocale: "en", supportedLocales: ["en", "pl"] });
+
+    const confirm = jest.fn(async () => undefined);
+    await expect(removeLocale(api, "en", { confirm })).rejects.toMatchObject({ code: "default_locale" });
+    await expect(removeLocale(api, "fr", { confirm })).rejects.toMatchObject({ code: "locale_not_supported" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.method === "DELETE")).toBe(false);
+    await removeLocale(api, "pl", { confirm });
+    expect(confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("says which share links show the live build and which an older one", async () => {
+    const { api } = fakeApi((call) => call.path === "deployments"
+      ? plain({ deployments: [{ id: "w1", name: "Production", active_release_id: "r2" }] })
+      : ok({ canShare: true, links: [
+        { id: "a", status: "active", releaseId: "r2" },
+        { id: "b", status: "active", releaseId: "r1" },
+      ] }));
+    const result = await listShareLinks(api, {});
+    expect(result.website.liveReleaseId).toBe("r2");
+    expect(result.links.map((link) => [link.id, link.build])).toEqual([["a", "live"], ["b", "older"]]);
+  });
+
+  it("reports languages with no translation yet as missing", async () => {
+    const { api } = fakeApi(() => ok({ defaultLocale: "en", locales: [{ locale: "en", status: "current" }, { locale: "pl", status: "outdated" }] }));
+    expect(await storagePathLocales(api, "home.json", "doc:home", null, ["en", "pl", "de"])).toEqual([
+      { ref: "doc:home", locale: "pl", status: "outdated" },
+      { ref: "doc:home", locale: "de", status: "missing" },
+    ]);
+    expect(await storagePathLocales(api, "home.json", "doc:home", "de", ["en", "pl", "de"])).toEqual([
+      { ref: "doc:home", locale: "de", status: "missing" },
+    ]);
   });
 
   it("creates a form once", async () => {

@@ -1,7 +1,10 @@
 ---
 import JokeCard from "../components/JokeCard.astro";
-import { siteSettings, todaysJoke } from "../data/jokes";
+import { loadContent, usesAtMyApp } from "../data/content";
 import BaseLayout from "../layouts/BaseLayout.astro";
+
+const { siteSettings, jokes } = await loadContent(Astro);
+const todaysJoke = jokes[0];
 ---
 
 <BaseLayout title={siteSettings.title} description={siteSettings.description}>
@@ -14,14 +17,23 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         A starter that is tiny, typed, and ready for real content.
       </h1>
       <p class="mt-6 max-w-2xl text-lg leading-8 text-[var(--ama-muted)]">
-        Replace the local sample data with AtMyApp content when your project is ready.
-        The schema, commands, pages, and layout are already in place.
+        {
+          usesAtMyApp
+            ? "This page shows the jokes and copy published in your AtMyApp project."
+            : "This page shows local sample jokes. Add your API keys to .env to show your AtMyApp content instead."
+        }
       </p>
       <div class="mt-8 flex flex-wrap gap-3">
         <a class="button-primary" href="/archive/">View archive</a>
         <a class="button-secondary" href="https://docs.atmyapp.com">Read docs</a>
       </div>
     </div>
-    <JokeCard joke={todaysJoke} featured />
+    {
+      todaysJoke ? (
+        <JokeCard joke={todaysJoke} featured />
+      ) : (
+        <p class="text-[var(--ama-muted)]">No jokes yet. Add one in AtMyApp or with 'atmyapp entries create jokes'.</p>
+      )
+    }
   </section>
 </BaseLayout>

@@ -16,8 +16,9 @@ export function jsonInput(input: string): unknown {
 }
 
 function renderEntry(result: Awaited<ReturnType<typeof editEntry>>) {
-  console.log(`${result.dryRun ? "Would update" : "Updated"} ${result.ref} · ${result.file}`);
-  for (const warning of result.warnings) console.error(warning.message);
+  const verb = { create: ["Would create", "Created"], update: ["Would update", "Updated"], delete: ["Would delete", "Marked for deletion"] }[result.action];
+  console.log(`${verb[result.dryRun ? 0 : 1]} ${result.ref}${result.action === "delete" ? "" : ` · ${result.file}`}`);
+  for (const warning of result.warnings) console.error(`Warning: ${warning.message}`);
 }
 
 export function addEntryDraftCommands(command: Command) {

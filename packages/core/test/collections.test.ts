@@ -107,6 +107,43 @@ describe("Collections client", () => {
     expect(requestUrl?.searchParams.get("offset")).toBe("50");
   });
 
+  it("orders by a content field and refuses an order it cannot send", async () => {
+    let requestUrl: URL | undefined;
+    server.use(
+      http.get(`${API_BASE_URL}/collections/:collection/entries`, ({ request }) => {
+        requestUrl = new URL(request.url);
+        return HttpResponse.json({ success: true, data: { entries: [], total: 0 } });
+      })
+    );
+    const client = createAtMyAppClient({ apiKey: "k", baseUrl: API_BASE_URL, errorPolicy: "throw" });
+    await client.collections.list("orders", { order: "priceFrom.asc" });
+    expect(requestUrl?.searchParams.get("order")).toBe("priceFrom.asc");
+    await expect(client.collections.list("orders", { order: "price from.asc" })).rejects.toThrow(
+      'cannot order by "price from.asc"'
+    );
+  });
+
+  it("sends list and comparison values the server reads back exactly", async () => {
+    let requestUrl: URL | undefined;
+    server.use(
+      http.get(`${API_BASE_URL}/collections/:collection/entries`, ({ request }) => {
+        requestUrl = new URL(request.url);
+        return HttpResponse.json({ success: true, data: { entries: [], total: 0 } });
+      })
+    );
+    const client = createAtMyAppClient({ apiKey: "k", baseUrl: API_BASE_URL });
+    await client.collections.list("orders", {
+      filter: F.and(
+        F.in("author", ["Smith, John", "Jane"]),
+        F.in("price", [111, 19.5]),
+        F.eq("code", "001")
+      ),
+    });
+    expect(requestUrl?.searchParams.get("author.in")).toBe('("Smith, John",Jane)');
+    expect(requestUrl?.searchParams.get("price.in")).toBe("(111,19.5)");
+    expect(requestUrl?.searchParams.get("code.eq")).toBe('"001"');
+  });
+
   it("supports getById via id.eq and limit 1", async () => {
     let requestUrl: URL | undefined;
     server.use(
@@ -125,7 +162,8 @@ describe("Collections client", () => {
     const client = createAtMyAppClient({ apiKey: "k", baseUrl: API_BASE_URL });
     const row = await client.collections.getById("orders", "123");
     expect(row?.id).toBe("123");
-    expect(requestUrl?.searchParams.get("id.eq")).toBe("123");
+    // Quoted so the server compares the text id "123", not the number 123.
+    expect(requestUrl?.searchParams.get("id.eq")).toBe('"123"');
     expect(requestUrl?.searchParams.get("limit")).toBe("1");
   });
 
@@ -319,5 +357,24 @@ describe("Collections client", () => {
     await expect(client.collections.list("orders")).rejects.toThrow(
       "Collections request failed"
     );
+  });
+});
+
+describe("mistakes the client reports instead of returning nothing", () => {
+  const { createAtMyAppClient, defineCollection, defineSchema, s } = jest.requireActual("../src");
+  const client = createAtMyAppClient({
+    apiKey: "k",
+    baseUrl: "https://api.example.test/v0/projects/p1",
+    schema: defineSchema({ definitions: { posts: defineCollection({ fields: { title: s.string() } }) } }),
+  });
+
+  it("names the collections when one is mistyped", async () => {
+    await expect(client.collections.list("post")).rejects.toThrow('"post" is not a collection in your schema. Collections: posts.');
+  });
+
+  it("refuses a limit or offset that can't select entries", async () => {
+    await expect(client.collections.list("posts", { limit: -1 })).rejects.toThrow("limit must be a whole number from 1");
+    await expect(client.collections.list("posts", { limit: 0 })).rejects.toThrow("limit must be a whole number from 1");
+    await expect(client.collections.list("posts", { offset: 1.5 })).rejects.toThrow("offset must be a whole number");
   });
 });

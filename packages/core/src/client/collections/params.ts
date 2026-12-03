@@ -1,5 +1,5 @@
 import { CollectionsFilterExpr, CollectionsListOptions, CollectionsPrimitive } from "../clientTypes";
-import { isValidFieldName, serializePrimitive, normalizeSelect, normalizeOrder, MAX_LIMIT } from "./utils";
+import { isValidFieldName, serializeFilterValue, serializePrimitive, normalizeSelect, normalizeOrder, MAX_LIMIT } from "./utils";
 
 function compileFilterToParams(filter?: CollectionsFilterExpr): {
   andParams: Record<string, string>;
@@ -19,10 +19,13 @@ function compileFilterToParams(filter?: CollectionsFilterExpr): {
     const key = `${field}.${op}`;
     if (op === "in") {
       const values = Array.isArray(value) ? value : [value];
-      const serialized = values.map(serializePrimitive).join(",");
+      const serialized = values.map(serializeFilterValue).join(",");
       andParams[key] = `(${serialized})`;
     } else {
-      andParams[key] = serializePrimitive(value as CollectionsPrimitive);
+      // `contains` matches text as given; other operators read typed values.
+      andParams[key] = op === "contains"
+        ? serializePrimitive(value as CollectionsPrimitive)
+        : serializeFilterValue(value as CollectionsPrimitive);
     }
   };
 
@@ -34,10 +37,12 @@ function compileFilterToParams(filter?: CollectionsFilterExpr): {
     if (!isValidFieldName(field)) return undefined as unknown as string;
     if (op === "in") {
       const values = Array.isArray(value) ? value : [value];
-      const serialized = values.map(serializePrimitive).join(",");
+      const serialized = values.map(serializeFilterValue).join(",");
       return `${field}.in.(${serialized})`;
     }
-    return `${field}.${op}.${serializePrimitive(value as CollectionsPrimitive)}`;
+    return `${field}.${op}.${op === "contains"
+      ? serializePrimitive(value as CollectionsPrimitive)
+      : serializeFilterValue(value as CollectionsPrimitive)}`;
   };
 
   const collect = (expr: CollectionsFilterExpr, withinOr = false) => {
@@ -102,12 +107,15 @@ export function buildParams(options?: CollectionsListOptions): URLSearchParams {
   if (options.range) {
     params.set("range", `${options.range[0]},${options.range[1]}`);
   }
-  if (typeof options.limit === "number") {
-    const clamped = Math.max(0, Math.min(options.limit, MAX_LIMIT));
-    params.set("limit", String(clamped));
+  if (options.limit != null) {
+    if (!Number.isInteger(options.limit) || options.limit < 1)
+      throw new RangeError(`limit must be a whole number from 1 to ${MAX_LIMIT} (got ${options.limit}).`);
+    params.set("limit", String(Math.min(options.limit, MAX_LIMIT)));
   }
-  if (typeof options.offset === "number") {
-    params.set("offset", String(Math.max(0, options.offset)));
+  if (options.offset != null) {
+    if (!Number.isInteger(options.offset) || options.offset < 0)
+      throw new RangeError(`offset must be a whole number of 0 or more (got ${options.offset}).`);
+    params.set("offset", String(options.offset));
   }
 
   const { andParams, orParams } = compileFilterToParams(options.filter);

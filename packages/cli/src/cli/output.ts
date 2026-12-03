@@ -121,7 +121,7 @@ export function resumeCommand(argv: readonly string[] = process.argv.slice(2)): 
   return ["atmyapp", ...kept.map(quote)].join(" ");
 }
 
-function approvalOptions(options: CommonOptions) {
+export function approvalOptions(options: CommonOptions) {
   return {
     wait: options.wait !== false,
     timeoutMs: waitTimeout("approval", options.approvalTimeout),
@@ -200,6 +200,14 @@ export function withApprovalOptions(root: Command): Command {
     command.commands.forEach(visit);
   };
   visit(root);
+  // Commander lets the last of --wait and --no-wait win silently.
+  root.hook("preAction", (program, action) => {
+    const args = (program as unknown as { rawArgs: string[] }).rawArgs.slice(2);
+    const end = args.indexOf("--");
+    const flags = end === -1 ? args : args.slice(0, end);
+    if (flags.includes("--wait") && flags.includes("--no-wait"))
+      action.error("error: use either --wait or --no-wait, not both.", { exitCode: EXIT.usage, code: "conflicting_options" });
+  });
   return root;
 }
 
@@ -253,6 +261,7 @@ export async function runAction<T>(
     }
     else {
       logger.error(error.message, options.verbose && error.code === "unexpected" ? raw : undefined);
+      for (const line of error.lines ?? []) console.error(`  ${line}`);
       if (error.fix) console.error(chalk.gray(`  ${error.fix}`));
     }
     process.exitCode = error.exitCode;
@@ -264,7 +273,12 @@ export async function runAction<T>(
 export function table(rows: Array<Record<string, unknown>>, columns: string[]): string {
   if (!rows.length) return chalk.gray("(none)");
   const text = (value: unknown) => (value === undefined || value === null ? "" : Array.isArray(value) ? value.join(", ") : String(value));
-  const widths = columns.map((column) => Math.min(48, Math.max(column.length, ...rows.map((row) => text(row[column]).length))));
+  // Long values are cut at 48 characters, except addresses: a cut URL is useless.
+  const widths = columns.map((column) => {
+    const values = rows.map((row) => text(row[column]));
+    const width = Math.max(column.length, ...values.map((value) => value.length));
+    return values.some((value) => /^https?:\/\//.test(value)) ? width : Math.min(48, width);
+  });
   const line = (values: string[]) => values.map((value, index) => value.slice(0, widths[index]).padEnd(widths[index])).join("  ").trimEnd();
   return [chalk.bold(line(columns)), ...rows.map((row) => line(columns.map((column) => text(row[column]))))].join("\n");
 }

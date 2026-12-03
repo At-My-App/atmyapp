@@ -2,14 +2,16 @@ import { Command, Option } from "commander";
 import { editTranslation } from "../../runtime/locales";
 import { mergeSpace } from "../../runtime/refresh";
 import { pullContent } from "../../runtime/pull";
+import { reconcilePublishedSpaces } from "../../runtime/sessions";
 import { ContentStore } from "../../runtime/store";
 import type { MergeSide } from "../../runtime/merge";
-import { assertDraftValid, compileDraft, draftSchemaWarnings } from "../../runtime/compile";
+import { assertDraftValid, compileDraft, draftSchemaWarnings, issueLine } from "../../runtime/compile";
 import { CliError, EXIT } from "../../runtime/errors";
 import { applyJsonPatch, setJsonValue } from "../../runtime/jsonPatch";
 import { parseRef } from "../../runtime/refs";
 import { editLocalContent, grepSpace, selectWorkItems, workSummary } from "../../runtime/workingCopy";
-import { connect, printValue, runAction, table } from "../output";
+import { connect, runAction, table } from "../output";
+import { conflictFix, conflictLines, renderContentDiff, renderMerge } from "./draftOutput";
 import { jsonInput } from "./entryDrafts";
 import { draftOptions, workFor, type DraftOptions } from "./draftOptions";
 
@@ -28,7 +30,10 @@ function changedItems(options: DraftOptions, refs: string[]) {
 function mergeResult(result: Awaited<ReturnType<typeof mergeSpace>>) {
   if (result.conflicts.length)
     throw new CliError("conflict", `${result.conflicts.length} field conflict(s) require a choice.`, {
-      exitCode: EXIT.conflict, details: result, fix: "Use 'atmyapp content resolve' with the reported ref and pointer.",
+      exitCode: EXIT.conflict,
+      details: result,
+      lines: conflictLines(result.conflicts),
+      fix: conflictFix(result.conflicts),
     });
   return result;
 }
@@ -42,9 +47,14 @@ export function addContentDraftCommands(command: Command) {
         .addHelpText("after", "\nExample: atmyapp content refresh doc:home\nDry-run compares with the last local pull.")
         .action((ref: string | undefined, options: DraftOptions) => runAction(options, async () => {
           const store = new ContentStore();
-          if (!options.dryRun) await pullContent(connect(options).api, { store });
+          if (!options.dryRun) {
+            const { api } = connect(options);
+            await pullContent(api, { store });
+            // Clears edits whose draft was published, so the space is usable again.
+            await reconcilePublishedSpaces(api, store);
+          }
           return mergeResult(await mergeSpace(workFor(options, store), { refs: ref ? [ref] : [], dryRun: options.dryRun }));
-        }, printValue)),
+        }, renderMerge)),
     )
     .addCommand(
       draftOptions(new Command("resolve"), { write: true })
@@ -55,7 +65,7 @@ export function addContentDraftCommands(command: Command) {
         .addHelpText("after", "\nExample: atmyapp content resolve doc:home --take ours --pointer /title")
         .action((ref: string, options: DraftOptions & { take: MergeSide; pointer?: string }) => runAction(options,
           async () => mergeResult(await mergeSpace(workFor(options), { refs: [ref], dryRun: options.dryRun, resolve: options })),
-          printValue,
+          renderMerge,
         )),
     )
     .addCommand(
@@ -132,7 +142,7 @@ export function addContentDraftCommands(command: Command) {
                 })),
               };
             },
-            printValue,
+            renderContentDiff,
           ),
         ),
     )
@@ -170,9 +180,13 @@ export function addContentDraftCommands(command: Command) {
               return { items: items.length, issues, warnings: draftSchemaWarnings(work, process.cwd()) };
             },
             (result) => {
-              console.log(`Validated ${result.items} item(s).`);
-              for (const warning of result.warnings) console.error(warning.message);
-              for (const issue of result.issues) console.log(`${issue.ref}${issue.pointer}: ${issue.message}`);
+              console.log(
+                result.items
+                  ? `Validated ${result.items} item(s): no blocking issues.`
+                  : "Nothing to validate: the space has no changes.",
+              );
+              for (const issue of result.issues) console.log(`Warning: ${issueLine(issue)}`);
+              for (const warning of result.warnings) console.error(`Warning: ${warning.message}`);
             },
           ),
         ),

@@ -325,6 +325,18 @@ test("an interrupted journal write can retry the same operation ID", async () =>
   expect(api.writes).toHaveLength(1);
 });
 
+test("a push that is still retrying says why the last attempt failed", async () => {
+  const { work } = draftFixture(cwd);
+  const api = new FakeDraftApi();
+  api.retrying = { code: "dependency-unavailable", message: "Git storage timed out" };
+  await editLocalContent({ work, ref: "doc:about", edit: () => ({ title: "Retry" }) });
+  await expect(push(work, api.client, { waitMs: 0 })).rejects.toMatchObject({
+    code: "stage_pending",
+    message: expect.stringContaining("Git storage timed out"),
+    details: expect.objectContaining({ state: "retry_wait" }),
+  });
+});
+
 test("retains replacement semantics when a field is removed between entry merges", async () => {
   const { work } = draftFixture(cwd);
   await editEntry({ work, collection: "posts", entryId: "first", data: { title: "Revised" } });

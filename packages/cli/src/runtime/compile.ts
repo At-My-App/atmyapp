@@ -1,4 +1,4 @@
-import { maxStagedAssetBytes } from "./assetFiles";
+import { isLocalAsset, maxStagedAssetBytes } from "./assetFiles";
 import { draftTranslationSource, translationSchema } from "./locales";
 import { binaryUpload, materializeAssets } from "./assetDrafts";
 import {
@@ -110,6 +110,54 @@ export function serverItemKey(ref: SpaceRef, type?: StagedOperation["type"]): st
   return document ? ["document", part(ref.name)].join("|") : ["file", part(ref.name), part(ref.locale)].join("|");
 }
 
+/**
+ * The ref people know for a server item key, such as `entry:posts/first@de`
+ * for `entry|5:posts|5:first|2:de`. Unknown keys are returned unchanged.
+ */
+export function describeItemKey(itemKey: string): string {
+  const bar = itemKey.indexOf("|");
+  if (bar < 0) return itemKey;
+  const kind = itemKey.slice(0, bar);
+  const parts: Array<string | undefined> = [];
+  let remaining = itemKey.slice(bar + 1);
+  while (remaining) {
+    if (remaining.startsWith("-")) {
+      parts.push(undefined);
+      remaining = remaining.slice(1);
+    } else {
+      const match = /^(\d+):/.exec(remaining);
+      if (!match) return itemKey;
+      const start = match[0].length;
+      // Lengths count UTF-8 bytes.
+      const bytes = Buffer.from(remaining.slice(start), "utf8");
+      const value = bytes.subarray(0, Number(match[1])).toString("utf8");
+      parts.push(value);
+      remaining = remaining.slice(start + value.length);
+    }
+    if (remaining && !remaining.startsWith("|")) return itemKey;
+    remaining = remaining.slice(1);
+  }
+  const at = (locale?: string) => (locale ? `@${locale}` : "");
+  const [first, second, third] = parts;
+  if (!first) return itemKey;
+  switch (kind) {
+    case "entry":
+      return second ? `entry:${first}/${second}${at(third)}` : itemKey;
+    case "document":
+      return `doc:${first}`;
+    case "file":
+      return `file:${first}${at(second)}`;
+    case "publicAsset":
+      return `public:${first}`;
+    case "documentAsset":
+      return second ? `doc:${first} (file ${second})` : itemKey;
+    case "entryBlob":
+      return second ? `entry file ${first}/${second}` : itemKey;
+    default:
+      return itemKey;
+  }
+}
+
 function operationFor(work: WorkingCopy, item: WorkItem, definitionName: string | undefined, content: unknown, mimeType: string, cache: boolean): { operation: StagedOperation; upload?: UploadSource } {
   const { ref } = item;
   if (ref.kind === "entry") {
@@ -218,6 +266,9 @@ export function compileDraft(work: WorkingCopy, items: WorkItem[], cacheUploads 
       attachments = transformed.uploads;
       if (!ref.locale && attachments.length) value = transformed.content;
       const validation = validate(transformed.content, definition, "draft", work.schema.compiled.configs);
+      if (!ref.locale && "fields" in definition)
+        for (const issue of undeclaredFieldIssues(ref, transformed.content, item.base.fingerprint ? work.publishedValue(ref, true) : undefined, definition.fields))
+          issues.push(issue);
       for (const issue of [...result.issues, ...validation.issues, ...(ref.locale ? [
         ...validateLocalizedItemIdentities(value, definition, source),
         ...validateLocalizedOverlayFields(value, definition),
@@ -257,14 +308,77 @@ export function assertDraftValid(issues: DraftIssue[]) {
     throw new CliError("validation_failed", `${hard.length} validation issue(s) must be fixed.`, {
       exitCode: EXIT.validation,
       details: { issues },
+      lines: hard.map(issueLine),
     });
+}
+
+/**
+ * Issues in one entry value, checked as a draft. Local files (`{ $file }`)
+ * are left out: they are checked when the draft is pushed.
+ */
+export function entryValueIssues(work: WorkingCopy, ref: SpaceRef, value: Record<string, unknown>): DraftIssue[] {
+  const definition = work.schema.collection(ref.name);
+  const withoutLocalFiles = (input: unknown): unknown =>
+    Array.isArray(input)
+      ? input.map(withoutLocalFiles)
+      : record(input)
+        ? isLocalAsset(input)
+          ? undefined
+          : Object.fromEntries(Object.entries(input).map(([key, entry]) => [key, withoutLocalFiles(entry)]))
+        : input;
+  const checked = withoutLocalFiles(value);
+  const normalized = normalizeContent(checked, definition, {
+    resourceIdentity: `entry:${ref.name}:${ref.entryId}`,
+    createKey: createItemKey,
+    configs: work.schema.compiled.configs,
+  });
+  const issues = [...normalized.issues, ...validate(normalized.value, definition, "draft", work.schema.compiled.configs).issues];
+  const result: DraftIssue[] = undeclaredFieldIssues(ref, checked, work.publishedValue(ref, true), definition.fields);
+  for (const issue of issues) {
+    const next = forItem(ref, issue);
+    if (!result.some((prior) => prior.pointer === next.pointer && prior.code === next.code)) result.push(next);
+  }
+  return result;
+}
+
+const SYSTEM_FIELDS = new Set(["id", "created", "updated", "created_at", "updated_at", "createdAt", "updatedAt"]);
+
+/**
+ * New top-level keys the schema doesn't declare, such as a typo. A warning:
+ * publishing asks for consent. Keys the published value already has are fine.
+ * Keep in sync with `undeclaredFields` in the server's contentContract.ts.
+ */
+export function undeclaredFieldIssues(ref: SpaceRef, value: unknown, base: unknown, fields: Record<string, unknown>): DraftIssue[] {
+  if (!record(value)) return [];
+  const before = record(base) ? base : {};
+  return Object.keys(value)
+    .filter((key) => !(key in fields) && !(key in before) && !SYSTEM_FIELDS.has(key) && !key.startsWith("_") && !key.startsWith("$"))
+    .map((key) => ({
+      ref: formatRef(ref),
+      pointer: "/" + key.replace(/~/g, "~0").replace(/\//g, "~1"),
+      code: "unknown-field",
+      message: `"${key}" is not a field in the schema, so websites won't read it. Check the spelling, or add the field to the schema.`,
+      severity: "overridable" as const,
+    }));
+}
+
+/** One issue for people: where it is and what is wrong. */
+export function issueLine(issue: DraftIssue): string {
+  return `${issue.ref}${issue.pointer}: ${issue.message}`;
 }
 
 export function draftSchemaWarnings(work: WorkingCopy, cwd: string) {
   const filename = path.resolve(cwd, "atmyapp.schema.ts");
   if (!fs.existsSync(filename)) return [];
   const source = compileCanonicalSource({ filename, code: fs.readFileSync(filename, "utf8") });
-  if (source.output && new RemoteSchema(source.output).hash === work.schema.hash) return [];
+  if (!source.output) return [];
+  let same = false;
+  try {
+    same = work.schema.declares(new RemoteSchema(source.output));
+  } catch {
+    // An invalid local schema differs too; 'atmyapp migrate' reports why.
+  }
+  if (same) return [];
   return [
     {
       code: "schema_differs",

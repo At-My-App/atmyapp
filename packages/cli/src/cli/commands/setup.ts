@@ -241,7 +241,7 @@ export function addProjectWebsite(projects: Command): Command {
     }), (result) => {
       console.log(chalk.green(`Website set up from ${result.repository}.`));
       console.log(table(result.steps.map((step) => ({ step: step.id, status: step.status })), ["step", "status"]));
-      console.log(chalk.gray("Next: 'atmyapp hosting deploy --wait'."));
+      console.log(chalk.gray("Next: 'atmyapp hosting deploy --wait' creates the website and builds it."));
     }));
   return projects.addCommand(new Command("website").description("The project's website setup").addCommand(websiteConnect));
 }
@@ -392,8 +392,9 @@ export function addPreviewSetup(preview: Command): Command {
 export function addLocaleSetup(locales: Command): Command {
   return locales
     .addCommand(withCommonOptions(new Command("add")).description("Add a language (safe to run twice)").argument("<code>", "Language code, such as de")
-      .addHelpText("after", "\nRefused while drafts are open; the error lists them.")
-      .action((code: string, opts: Opts) => runAction(opts, () => addLocale(connect(opts).api, code),
+      .option("--default <code>", "For the first language: the language content is written in")
+      .addHelpText("after", "\nRefused while drafts are open; the error lists them.\n\nFirst language: atmyapp locales add pl --default en")
+      .action((code: string, opts: Opts & { default?: string }) => runAction(opts, () => addLocale(connect(opts).api, code, { defaultLocale: opts.default }),
         (result) => console.log(result.unchanged ? chalk.gray(`${result.locale} is already a language.`) : chalk.green(`Added ${result.locale}.`)))))
     .addCommand(withCommonOptions(new Command("default")).description("Make a language the default").argument("<code>", "Language code")
       .action((code: string, opts: Opts) => runAction(opts, () => setDefaultLocale(connect(opts).api, code),
@@ -405,8 +406,8 @@ export function addLocaleSetup(locales: Command): Command {
       .option("--if-exists", "Succeed when it isn't a language")
       .addHelpText("after", "\nA failed cleanup exits 1 with locale_cleanup_failed and the job ID.")
       .action((code: string, opts: WaitOpts & { yes?: boolean; ifExists?: boolean }) => runAction(opts, async ({ json }) => {
-        await confirm(opts as never, `Remove ${code}? Its translations are deleted.`);
         return removeLocale(connect(opts).api, code, {
+          confirm: () => confirm(opts as never, `Remove ${code}? Its translations are deleted.`),
           wait: opts.wait, ifExists: opts.ifExists, timeoutMs: waitTimeout("cleanup", opts.timeout), onProgress: progress(json),
         });
       }, (result) => console.log(!result.removed ? `${result.locale} isn't a language.` : `Removed ${result.locale}. Cleanup ${result.job?.status ?? "started"}${result.job ? ` (job ${result.job.id})` : ""}.`))))

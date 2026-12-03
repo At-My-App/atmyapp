@@ -89,13 +89,27 @@ function variantFor(variants: unknown, locale: string): StoredVariant | null {
   };
 }
 
+/**
+ * The read API returns a file translation as `{ content }` (an overlay of a
+ * structured document) or `{ raw }` (a replacement text). The working copy,
+ * like Git storage, keeps the overlay or text itself.
+ */
+export function unwrapFileVariant(variant: StoredVariant): StoredVariant {
+  const data = variant.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return variant;
+  const key = variant.mode === "replace" ? "raw" : "content";
+  return key in data ? { ...variant, data: (data as Record<string, unknown>)[key] } : variant;
+}
+
 /** Translations of one file, as stored. */
 export async function readFileVariants(api: ApiClient, storagePath: string): Promise<Record<string, StoredVariant>> {
   const list = await api.json<unknown[]>("GET", `storage/variants/${encodeStoragePath(storagePath)}`, {
     query: { branch: "main" },
     allow: [400, 404],
   });
-  return variantsByLocale(list);
+  return Object.fromEntries(
+    Object.entries(variantsByLocale(list)).map(([locale, variant]) => [locale, unwrapFileVariant(variant)]),
+  );
 }
 
 /** Translations of one entry, as stored. */
@@ -418,11 +432,21 @@ interface LocaleDiscovery {
   locales: Array<{ locale: string; status: string; missingPathCount?: number; outdatedPathCount?: number }>;
 }
 
-function rows(ref: string, discovery: LocaleDiscovery | null, only?: string | null): LocaleStatusRow[] {
-  return (discovery?.locales ?? [])
+/**
+ * One row per translation the server reports, plus a `missing` row for each
+ * of the project's languages (`expected`) that has no translation yet: the
+ * server lists only languages that have one.
+ */
+function rows(ref: string, discovery: LocaleDiscovery | null, only?: string | null, expected: string[] = []): LocaleStatusRow[] {
+  const reported = discovery?.locales ?? [];
+  const defaultLocale = discovery?.defaultLocale ?? null;
+  const absent = expected
+    .filter((locale) => locale !== defaultLocale && !reported.some((row) => row.locale === locale))
+    .map((locale) => ({ locale, status: "missing" }));
+  return [...reported, ...absent]
     .filter((row) => !only || row.locale === only)
-    .filter((row) => row.locale !== discovery?.defaultLocale)
-    .map((row) => ({
+    .filter((row) => row.locale !== defaultLocale)
+    .map((row: LocaleDiscovery["locales"][number]) => ({
       ref,
       locale: row.locale,
       status: row.status,
@@ -431,19 +455,19 @@ function rows(ref: string, discovery: LocaleDiscovery | null, only?: string | nu
     }));
 }
 
-export async function storagePathLocales(api: ApiClient, storagePath: string, ref: string, locale?: string | null) {
+export async function storagePathLocales(api: ApiClient, storagePath: string, ref: string, locale?: string | null, expected: string[] = []) {
   const discovery = await api.json<LocaleDiscovery>("GET", `storage/locales/${encodeStoragePath(storagePath)}`, {
     query: { branch: "main" },
     allow: [400, 404],
   });
-  return rows(ref, discovery, locale);
+  return rows(ref, discovery, locale, expected);
 }
 
-export async function entryLocales(api: ApiClient, collection: string, entryId: string, locale?: string | null) {
+export async function entryLocales(api: ApiClient, collection: string, entryId: string, locale?: string | null, expected: string[] = []) {
   const discovery = await api.json<LocaleDiscovery>(
     "GET",
     `collections/${encodeURIComponent(collection)}/entries/${encodeURIComponent(entryId)}/locales`,
     { query: { branch: "main" }, allow: [400, 404] },
   );
-  return rows(`entry:${collection}/${entryId}`, discovery, locale);
+  return rows(`entry:${collection}/${entryId}`, discovery, locale, expected);
 }

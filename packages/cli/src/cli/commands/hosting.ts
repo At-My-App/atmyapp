@@ -2,9 +2,34 @@ import { stripVTControlCharacters } from "node:util";
 import { Command } from "commander";
 import { CliError } from "../../runtime/errors";
 import { waitTimeout } from "../../runtime/duration";
-import { hostingDeploy, hostingLogs, hostingPromote, hostingReleases, hostingStatus } from "../../runtime/hosting";
-import { connect, printValue, runAction, table, withCommonOptions, type CommonOptions } from "../output";
+import { failedLatestBuild, hostingDeploy, hostingLogs, hostingPromote, hostingReleases, hostingStatus } from "../../runtime/hosting";
+import { connect, runAction, table, withCommonOptions, type CommonOptions } from "../output";
 import { listPreviewBuilds, listShareLinks, openPreviewBuild, revokeShareLink, sharePreview } from "../../runtime/previewServers";
+
+type PreviewBuild = { releaseId: string; branch?: string | null; commitSha?: string | null; status: string; errorDetail?: string | null; createdAt?: string; openComments?: number };
+type PreviewList = {
+  available?: boolean;
+  previewBranch?: { branch: string; live: PreviewBuild | null; latest: PreviewBuild | null; openComments?: number } | null;
+  oneTime?: PreviewBuild[];
+};
+
+/** `hosting previews ls`: the preview branch and one-time preview builds. */
+function renderPreviews(result: { website: { name: string }; previews: unknown }) {
+  const previews = (result.previews ?? {}) as PreviewList;
+  if (previews.available === false) console.error("Previews aren't available right now.");
+  const rows: Array<Record<string, unknown>> = [];
+  const row = (kind: string, build: PreviewBuild) => rows.push({
+    kind, releaseId: build.releaseId, status: build.status, branch: build.branch ?? "",
+    commit: build.commitSha?.slice(0, 7) ?? "", created: build.createdAt ?? "", comments: build.openComments || "",
+  });
+  const branch = previews.previewBranch;
+  if (branch?.live) row(`branch ${branch.branch} (live)`, branch.live);
+  if (branch?.latest && branch.latest.releaseId !== branch.live?.releaseId) row(`branch ${branch.branch} (latest)`, branch.latest);
+  for (const build of previews.oneTime ?? []) row("one-time", build);
+  console.log(rows.length ? table(rows, ["kind", "releaseId", "status", "branch", "commit", "created", "comments"]) : `${result.website.name} has no preview builds.`);
+  for (const build of [branch?.latest, ...(previews.oneTime ?? [])])
+    if (build?.status === "failed" && build.errorDetail) console.error(`${build.releaseId} failed: ${build.errorDetail}`);
+}
 
 type HostingOptions = CommonOptions & { deployment?: string; dryRun?: boolean };
 
@@ -23,7 +48,11 @@ export function hostingCommand(): Command {
       .description("List a website's share links")
       .option("--website <name>", "Which website (default: the only one)")
       .action((opts: SiteOptions) => runAction(opts, () => listShareLinks(connect(opts).api, opts),
-        (result) => console.log(table(result.links, ["id", "label", "status", "expiresAt", "createdBy"])))))
+        (result) => {
+          console.log(table(result.links, ["id", "label", "status", "build", "releaseId", "expiresAt", "createdBy"]));
+          if (result.links.some((link) => link.status === "active" && link.build === "older"))
+            console.log("Links marked 'older' show the build they were made for, not the live site. Share again to show the live build.");
+        })))
     .addCommand(withCommonOptions(new Command("revoke"))
       .description("Stop a share link working")
       .argument("<linkId>", "Link ID from 'hosting previews links ls'")
@@ -35,14 +64,14 @@ export function hostingCommand(): Command {
     .addCommand(withCommonOptions(new Command("ls"))
       .description("The preview branch and one-time preview builds")
       .option("--website <name>", "Which website (default: the only one)")
-      .action((opts: SiteOptions) => runAction(opts, () => listPreviewBuilds(connect(opts).api, opts), (result) => printValue(result.previews))))
+      .action((opts: SiteOptions) => runAction(opts, () => listPreviewBuilds(connect(opts).api, opts), renderPreviews)))
     .addCommand(withCommonOptions(new Command("share"))
-      .description("A link anyone can open to a finished build (the live one unless --release)")
+      .description("A link anyone can open to one finished build: the live build now, or --release. Later deploys don't change it.")
       .requiredOption("--label <text>", "Who or what the link is for")
       .option("--expires <duration>", "1d, 7d or 30d", "7d")
       .option("--release <releaseId>", "A ready build, including preview builds")
       .option("--website <name>", "Which website (default: the only one)")
-      .addHelpText("after", "\nNeeds a personal login or token: project keys can't share.\n\nExample: atmyapp hosting previews share --label \"Client review\" --expires 7d")
+      .addHelpText("after", "\nThe link keeps showing that build after later deploys; share again for a newer one. Needs a personal login or token: project keys can't share.\n\nExample: atmyapp hosting previews share --label \"Client review\" --expires 7d")
       .action((opts: SiteOptions & { label: string; expires?: string; release?: string }) => runAction(opts,
         () => sharePreview(connect(opts).api, opts), (result) => console.log(result.link.url))))
     .addCommand(withCommonOptions(new Command("open"))
@@ -65,9 +94,15 @@ export function hostingCommand(): Command {
           const stateByDeployment = new Map(result.publication.websites.map((site) => [site.deploymentId, site.state]));
           const rows = result.deployments.map((deployment) => ({
             name: deployment.name, id: deployment.id, release: deployment.active_release_id,
+            latest: deployment.latestRelease ? `${deployment.latestRelease.status} ${deployment.latestRelease.id}` : "",
             preset: deployment.buildPreset?.name ?? deployment.build_preset_id, publication: stateByDeployment.get(deployment.id),
           }));
-          console.log(table(rows, ["name", "id", "release", "preset", "publication"]));
+          console.log(table(rows, ["name", "id", "release", "latest", "preset", "publication"]));
+          for (const deployment of result.deployments) {
+            if (deployment.url) console.log(`${deployment.name}: ${deployment.url}`);
+            const failed = failedLatestBuild(deployment);
+            if (failed) console.error(`The latest build of ${deployment.name} failed; the site still shows an older release. See: atmyapp hosting logs ${failed.id}`);
+          }
           console.log("Domains\n" + table(result.domains, ["hostname", "status", "deploymentId"]));
           if (result.publication.contentCommit) console.log("Content commit " + result.publication.contentCommit);
         })))
@@ -92,7 +127,7 @@ export function hostingCommand(): Command {
           }
           throw error;
         }
-      }, (result) => console.log(result.dryRun ? "Would build " + result.deployment.name + "."
+      }, (result) => console.log(result.dryRun ? (result.deployment.id ? "Would build " + result.deployment.name + "." : "Would create the website " + result.deployment.name + " and build it.")
         : "Release " + result.release.id + " · " + result.release.status))))
     .addCommand(withCommonOptions(new Command("logs"), { ndjson: true })
       .description("Read a release’s build logs. With --json, output is NDJSON.")

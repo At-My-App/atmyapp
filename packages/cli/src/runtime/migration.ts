@@ -10,7 +10,7 @@ export interface RemoteMigrationPlan {
   baseHeadSha: string | null;
   unchanged: boolean;
   operations: MigrationOperation[];
-  changes: Array<{ kind: string; definitionName: string; fieldPath?: string }>;
+  changes: Array<{ kind: string; definitionName: string; fieldPath?: string; compatibility?: string }>;
   actions: Array<{ type: string; message: string }>;
   destructive: {
     issues: Array<{
@@ -100,7 +100,7 @@ async function call<T>(
     };
   }
   const text = await response.text();
-  let parsed: { success?: boolean; data?: any; error?: string } | undefined;
+  let parsed: { success?: boolean; data?: any; error?: string; code?: string; approval?: unknown } | undefined;
   try {
     parsed = text ? JSON.parse(text) : undefined;
   } catch {
@@ -111,8 +111,9 @@ async function call<T>(
   return {
     ok: false,
     status: response.status,
-    code: parsed?.data?.code,
-    data: parsed?.data,
+    code: parsed?.data?.code ?? parsed?.code,
+    // A 428 approval_required names the approval at the top level.
+    data: parsed?.approval ? { ...parsed?.data, approval: parsed.approval } : parsed?.data,
     error: parsed?.error || text || `HTTP ${response.status}`,
     // A gateway timeout or server error after dispatch does not prove nothing was written.
     uncertain: response.status >= 500,

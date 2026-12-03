@@ -262,6 +262,68 @@ describe("Storage client", () => {
     );
   });
 
+  it("builds a document nobody has published yet from schema defaults, even in throw mode", async () => {
+    // What the storage API answers for a declared but never published document.
+    server.use(
+      http.get(`${API_BASE_URL}/storage/f/content/site.json`, () =>
+        HttpResponse.json(
+          { success: false, data: null, error: "File not found" },
+          { status: 404 }
+        )
+      )
+    );
+    const client = createAtMyAppClient({
+      apiKey: "k",
+      baseUrl: API_BASE_URL,
+      schema,
+      errorPolicy: "throw",
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(client.storage.getValue("settings")).resolves.toEqual({
+      theme: "sunrise",
+      retries: 3,
+    });
+    await expect(client.storage.getFromPath("content/site.json")).resolves.toEqual({
+      theme: "sunrise",
+      retries: 3,
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('"content/site.json" has not been published yet')
+    );
+    warn.mockRestore();
+  });
+
+  it("keeps failing loudly, with the server's reason, when the API cannot be reached as configured", async () => {
+    server.use(
+      // A wrong base URL: a plain 404 page, not the storage API.
+      http.get(`${API_BASE_URL}/storage/f/content/site.json`, () =>
+        new HttpResponse("404 Not Found", { status: 404 })
+      )
+    );
+    const throwing = createAtMyAppClient({
+      apiKey: "k",
+      baseUrl: API_BASE_URL,
+      schema,
+      errorPolicy: "throw",
+    });
+    await expect(throwing.storage.getValue("settings")).rejects.toThrow(
+      'AtMyApp storage: could not read "content/site.json": Not Found (HTTP 404)'
+    );
+
+    server.use(
+      http.get(`${API_BASE_URL}/storage/f/content/site.json`, () =>
+        HttpResponse.json(
+          { success: false, data: null, error: "API key does not belong to this project" },
+          { status: 403 }
+        )
+      )
+    );
+    await expect(throwing.storage.getValue("settings")).rejects.toThrow(
+      "API key does not belong to this project (HTTP 403)"
+    );
+  });
+
   it("propagates locale defaults and per-call overrides", async () => {
     const urls: URL[] = [];
     server.use(

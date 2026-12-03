@@ -295,7 +295,10 @@ function runCommand(command: string, args: string[], cwd: string): Promise<void>
       stdio: "inherit",
     });
 
-    child.on("error", reject);
+    child.on("error", (error: NodeJS.ErrnoException) =>
+      reject(error.code === "ENOENT"
+        ? new Error(`${command} is not installed. Install it, or choose another package manager with --pm npm, pnpm, yarn or bun.`)
+        : error));
     child.on("close", (code) => {
       if (code === 0) {
         resolve();

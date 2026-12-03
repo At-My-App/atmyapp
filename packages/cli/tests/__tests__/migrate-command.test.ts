@@ -14,6 +14,7 @@ jest.mock("../../src/cli/utils", () => {
     uploadDefinitions: jest.fn(),
     logMigrationPlan: jest.fn(),
     planNeedsConfirmation: plans.planNeedsConfirmation,
+    incompatibleChanges: plans.incompatibleChanges,
     suggestedClearFromPlan: plans.suggestedClearFromPlan,
     readOperationsFile: jest.fn(),
     saveMigrationRecord: jest.fn(),
@@ -237,6 +238,35 @@ describe("migrate command", () => {
     );
   });
 
+  it("waits for the owner's approval when the migration deletes content, then applies it", async () => {
+    (getMigrateConfig as jest.Mock).mockReturnValue({
+      url: "https://api.atmyapp.test/v0/projects/project-1",
+      token: "ama_cs_" + "a".repeat(64),
+    });
+    (planRemoteMigration as jest.Mock).mockResolvedValue(planned());
+    const approval = { id: "a1", code: "ABCD", url: "https://app.atmyapp.test/approve/ABCD", summary: "Apply a schema change that deletes collections posts.", expiresAt: "2026-12-03T12:00:00Z", pollAfterMs: 1000 };
+    (applyRemoteMigration as jest.Mock)
+      .mockResolvedValueOnce({ ok: false, status: 428, code: "approval_required", data: { approval }, error: "Approval needed" })
+      .mockResolvedValueOnce({ ok: true, status: 200, data: { updated: true } });
+    const polled: string[] = [];
+    const fetchSpy = jest.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      polled.push(String(url));
+      return Response.json({ success: true, data: { approval: { status: "approved" } } });
+    });
+    const errors = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await run("--yes");
+    } finally {
+      fetchSpy.mockRestore();
+      errors.mockRestore();
+    }
+    expect(polled).toEqual(["https://api.atmyapp.test/v0/cli-approvals/a1"]);
+    expect(applyRemoteMigration).toHaveBeenCalledTimes(2);
+    const [first, second] = (applyRemoteMigration as jest.Mock).mock.calls.map((call) => call[1]);
+    expect(second.operationId).toBe(first.operationId);
+    expect(exit).not.toHaveBeenCalled();
+  });
+
   it("reports an unconfirmed apply as unknown instead of failed", async () => {
     (planRemoteMigration as jest.Mock).mockResolvedValue(planned());
     (applyRemoteMigration as jest.Mock).mockResolvedValue({
@@ -266,13 +296,34 @@ describe("migrate command", () => {
     expect(applyRemoteMigration).not.toHaveBeenCalled();
   });
 
-  it("compiles locally without contacting the server on --dry-run", async () => {
-    await run("--dry-run");
+  it("shows the server's plan on --dry-run and changes nothing", async () => {
+    (planRemoteMigration as jest.Mock).mockResolvedValue(
+      planned(plan({ effects: { changedResources: ["entry:posts:1"], samples: [] } })),
+    );
+    await run("--dry-run", "--clear-content", "home");
     expect(getMigrateConfig).toHaveBeenCalledWith(process.cwd(), {
       allowMissingSession: true,
     });
+    expect(planRemoteMigration).toHaveBeenCalledTimes(1);
+    expect(applyRemoteMigration).not.toHaveBeenCalled();
+    expect(uploadDefinitions).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it("compiles locally without contacting the server on --dry-run when no project is connected", async () => {
+    (getMigrateConfig as jest.Mock).mockReturnValue({});
+    await run("--dry-run");
     expect(planRemoteMigration).not.toHaveBeenCalled();
     expect(uploadDefinitions).not.toHaveBeenCalled();
+  });
+
+  it("asks before an incompatible schema change, such as turning localization on", async () => {
+    (planRemoteMigration as jest.Mock).mockResolvedValue(
+      planned(plan({ changes: [{ kind: "localization_changed", definitionName: "schema", compatibility: "incompatible" }] })),
+    );
+    await run();
+    expect(applyRemoteMigration).not.toHaveBeenCalled();
+    expect(exit).toHaveBeenCalledWith(6);
   });
 
   it("prints exactly one JSON document on stdout with --json", async () => {

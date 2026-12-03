@@ -55,7 +55,8 @@ it("requires TTY and confirmation for exact warnings, and resumes with the same 
   const work = fixtureWithDraft();
   let messageLost = false;
   const requests: Array<{ operationId: string; warningConsentToken?: string }> = [];
-  const fetch: typeof globalThis.fetch = async (_url, init) => {
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/inspect")) return ok({ ready: true, headSha: "head", sessionRevision: 1, conflictCount: 0, problems: [] });
     const body = JSON.parse(String(init?.body));
     requests.push(body);
     if (!body.warningConsentToken && !messageLost) return plain({ code: "publication-warnings", data: {
@@ -80,6 +81,60 @@ it("requires TTY and confirmation for exact warnings, and resumes with the same 
   await expect(stageCommit(api, work, options)).resolves.toMatchObject({ commitSha: "verified-head", projection: "pending" });
   expect(confirmWarnings).toHaveBeenCalledTimes(1);
   expect(new Set(requests.map((body) => body.operationId)).size).toBe(1);
+});
+
+it("saves a merge without conflicts before publishing, as the dashboard review does", async () => {
+  const work = fixtureWithDraft();
+  const calls: string[] = [];
+  const resolves: unknown[] = [];
+  let merged = false;
+  const inspection = () => ({
+    ready: merged, headSha: "head-2", sessionRevision: merged ? 2 : 1, conflictCount: 0, problems: [],
+    items: [{ itemKey: "document|9:home.json", itemRevision: 1, needsMerge: !merged, fields: [] }],
+  });
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    const endpoint = String(url).split("/staging/").at(-1)!;
+    calls.push(endpoint);
+    if (endpoint === "inspect") return ok(inspection());
+    if (endpoint === "resolve") {
+      resolves.push(JSON.parse(String(init?.body)));
+      merged = true;
+      return ok(inspection());
+    }
+    const body = JSON.parse(String(init?.body));
+    return ok({ committed: true, remainingItemCount: 0, receipt: { operationId: body.operationId, commitSha: "merged-head", projected: true } });
+  };
+  const api = new ApiClient(session, { fetch });
+
+  await expect(stageCommit(api, work, { message: "Check", dryRun: true })).resolves.toMatchObject({
+    inspection: { ready: true }, mergeable: ["document|9:home.json"],
+  });
+  expect(calls).toEqual(["inspect"]);
+
+  await expect(stageCommit(api, work, { message: "Publish" })).resolves.toMatchObject({
+    commitSha: "merged-head", merged: ["document|9:home.json"],
+  });
+  expect(calls.slice(1)).toEqual(["inspect", "resolve", "commit"]);
+  expect(resolves).toEqual([expect.objectContaining({
+    itemKey: "document|9:home.json", itemRevision: 1, sessionRevision: 1, headSha: "head-2", choices: [],
+  })]);
+});
+
+it("leaves real conflicts for 'stage conflicts' instead of merging them", async () => {
+  const work = fixtureWithDraft();
+  const calls: string[] = [];
+  const fetch: typeof globalThis.fetch = async (url) => {
+    const endpoint = String(url).split("/staging/").at(-1)!;
+    calls.push(endpoint);
+    if (endpoint === "inspect") return ok({
+      ready: false, headSha: "head-2", sessionRevision: 1, conflictCount: 1, problems: [],
+      items: [{ itemKey: "document|9:home.json", itemRevision: 1, needsMerge: true, fields: [{ path: ["title"] }] }],
+    });
+    return plain({ code: "commit-conflict", error: "Staged content conflicts with newer committed changes" }, 409);
+  };
+  const api = new ApiClient(session, { fetch });
+  await expect(stageCommit(api, work, { message: "Publish" })).rejects.toMatchObject({ code: "commit-conflict" });
+  expect(calls).toEqual(["inspect", "commit"]);
 });
 
 it("loads hosting status, polls releases and emits each log line once", async () => {
@@ -125,6 +180,34 @@ it("separates build failure with log tail from timeout after a release was admit
   await expect(hostingDeploy(testApi(failed))).rejects.toMatchObject({ code: "build_failed", exitCode: 1, details: { logs: ["start", "end"] } });
   await expect(hostingDeploy(testApi(release), { wait: true, timeoutMs: 0 })).rejects.toMatchObject({
     code: "deploy_timeout", exitCode: 8, details: { releaseId: "new", status: "pending", state: "pending", resume: "atmyapp hosting logs new --follow" },
+  });
+});
+
+it("creates the connected website on its first deploy, as the dashboard's go-live does", async () => {
+  const created: unknown[] = [];
+  const testApi = (record: unknown) => new ApiClient(session, { fetch: async (url, init) => {
+    const endpoint = String(url).replace(session.url + "/", "").split("?")[0];
+    if (endpoint === "deployments" && init?.method === "POST") {
+      created.push(JSON.parse(String(init.body)));
+      return plain({ deployment: site }, 201);
+    }
+    if (endpoint === "deployments") return plain({ deployments: [] });
+    if (endpoint === "website") return ok({ website: record });
+    if (endpoint === "deployments/deployment-1/releases") return plain({ release }, 202);
+    throw new Error("Unexpected test endpoint " + endpoint);
+  } });
+  const connected = { build_preset_id: "preset-1", api_key_id: "pk-ama-1" };
+
+  await expect(hostingDeploy(testApi(connected), { dryRun: true })).resolves.toMatchObject({
+    dryRun: true, deployment: { id: "", name: "Production", build_preset_id: "preset-1" },
+  });
+  expect(created).toEqual([]);
+
+  await expect(hostingDeploy(testApi(connected))).resolves.toMatchObject({ deployment: { id: site.id }, release: { id: "new" } });
+  expect(created).toEqual([{ name: "Production", build_preset_id: "preset-1", preview_visibility: "public" }]);
+
+  await expect(hostingDeploy(testApi(null))).rejects.toMatchObject({
+    code: "deployment_required", fix: expect.stringContaining("atmyapp projects website connect"),
   });
 });
 

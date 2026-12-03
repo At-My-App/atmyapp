@@ -12,7 +12,7 @@ import {
 } from "@atmyapp/structure";
 import { z } from "zod";
 import { CliError, EXIT } from "./errors";
-import { sha256Hex } from "./fingerprint";
+import { ENTRY_SYSTEM_FIELDS, sha256Hex } from "./fingerprint";
 import { applyJsonPatch } from "./jsonPatch";
 import { escapePointerToken, formatRef, parseRef } from "./refs";
 import { readSpace, withSpace, writeSpace, type SpaceFile, type SpaceRef } from "./spaces";
@@ -55,7 +55,20 @@ export function translationSchema(definition: Definition | undefined): FieldDefi
 function sourceAt(work: WorkingCopy, ref: SpaceRef, items: Map<string, WorkItem>) {
   const source = { ...ref, locale: undefined };
   const candidate = items.get(itemKey(source));
-  return candidate?.deleted ? undefined : candidate?.sha256 ? work.value(candidate) : work.publishedValue(source);
+  const value = candidate?.deleted ? undefined : candidate?.sha256 ? work.value(candidate) : work.publishedValue(source);
+  return ref.kind === "entry" ? withoutEntrySystemFields(value, canonicalSource(work, ref)) : value;
+}
+
+/**
+ * A pulled entry carries its id (and timestamps) beside its fields. They are
+ * not translatable content, so translation works on the declared fields only.
+ */
+function withoutEntrySystemFields(value: unknown, definition: Definition | undefined): unknown {
+  if (!record(value)) return value;
+  const declared = definition && "fields" in definition ? definition.fields : {};
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !ENTRY_SYSTEM_FIELDS.has(key) || key in declared),
+  );
 }
 
 function variantAt(work: WorkingCopy, ref: SpaceRef, space: SpaceFile | undefined) {

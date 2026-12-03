@@ -249,12 +249,13 @@ function compareFields(
       });
     }
 
-    if (isFieldOptional(currentField) && !isFieldOptional(nextField)) {
+    if (isFieldOptional(currentField) !== isFieldOptional(nextField)) {
+      // Requiring a field needs stored values; relaxing it is always safe.
       changes.push({
         kind: "field_requirement_changed",
         definitionName,
         fieldPath,
-        compatibility: "confirmable_convert",
+        compatibility: isFieldOptional(nextField) ? "compatible" : "confirmable_convert",
       });
     }
 

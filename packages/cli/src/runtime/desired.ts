@@ -7,7 +7,7 @@ import { codeSourceName, githubAccess, listCodeSources, type Repository } from "
 import { listDomains } from "./domains";
 import { CliError, EXIT } from "./errors";
 import { operation } from "./operations";
-import { imagePolicy, listForms, localization, waitForCleanup } from "./settings";
+import { imagePolicy, listForms, localization, requireLocalization, waitForCleanup } from "./settings";
 import { knownSettings, listPresets, listPreviewServers, listWebsites, secretNames } from "./setup";
 
 /**
@@ -178,7 +178,7 @@ const loaders: Record<Section, (api: ApiClient) => Promise<Partial<Current>>> = 
   domains: async (api) => ({ domains: (await listDomains(api)).domains }),
   locales: async (api) => {
     const [settings, jobs] = await Promise.all([
-      localization(api),
+      localization(api).then(requireLocalization),
       api.json<unknown>("GET", "localization/cleanup-jobs", { signal: AbortSignal.timeout(30_000) }),
     ]);
     const rows = Array.isArray(jobs) ? (jobs as Array<Record<string, unknown>>) : [];

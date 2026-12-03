@@ -1,3 +1,4 @@
+import { localizationHints } from "../../runtime/schema";
 import { Command } from "commander";
 import { randomUUID } from "crypto";
 import type { MigrationOperation } from "@atmyapp/structure";
@@ -12,6 +13,7 @@ import {
   logMigrationPlan,
   mergeClearRequests,
   ensureAmaDirectory,
+  incompatibleChanges,
   planNeedsConfirmation,
   readMigrationRecord,
   readOperationsFile,
@@ -32,10 +34,10 @@ import {
 } from "../../runtime";
 import type { OutputDefinition } from "../types/migrate";
 import { CliError, EXIT } from "../../runtime/errors";
-import { projectApiUrl } from "../../runtime/api";
+import { ApiClient, projectApiUrl, type PendingApproval } from "../../runtime/api";
 import { detectProjectIdFromUrl, resolveCredentials } from "../../runtime/session";
 import { browserLoginSession } from "../../runtime/credentials";
-import { requestedProject, withConnectionOptions, type ConnectionOptions } from "../output";
+import { approvalOptions, requestedProject, withConnectionOptions, type CommonOptions, type ConnectionOptions } from "../output";
 
 type MigrateCommandOptions = MigrateOptions & ConnectionOptions & {
   clearCollection?: string[];
@@ -153,10 +155,23 @@ async function runPlannedMigration(input: {
     });
   }
 
+  if (options.dryRun) {
+    if (!options.json)
+      logger.info(
+        planNeedsConfirmation(plan)
+          ? "Dry run: nothing was changed. Applying this plan needs --yes or a confirmation."
+          : "Dry run: nothing was changed. Run without --dry-run to apply this plan.",
+      );
+    return { status: "dry-run", plan };
+  }
+
   if (planNeedsConfirmation(plan) && !options.yes) {
+    const incompatible = incompatibleChanges(plan);
     if (!process.stdin.isTTY || options.json)
       throw new MigrationExit(
-        "This plan changes stored content. Review it and run again with --yes to apply it.",
+        incompatible.length && !plan.effects.changedResources.length
+          ? "This plan makes incompatible schema changes. Review it and run again with --yes to apply it."
+          : "This plan changes stored content. Review it and run again with --yes to apply it.",
         { status: "confirmation-required", plan },
       );
     if (!(await askYesNo("Apply this migration? (y/N) ")))
@@ -180,14 +195,25 @@ async function runPlannedMigration(input: {
     acceptWarnings: true,
     startedAt: new Date().toISOString(),
   });
-  const applied = await applyRemoteMigration(target, {
-    output,
-    operations,
-    clear,
-    planDigest: plan.digest,
-    operationId,
-    acceptWarnings: true,
-  });
+  const apply = () =>
+    applyRemoteMigration(target, {
+      output,
+      operations,
+      clear,
+      planDigest: plan.digest,
+      operationId,
+      acceptWarnings: true,
+    });
+  let applied = await apply();
+  if (!applied.ok && applied.code === "approval_required") {
+    // Deleting stored content waits for the owner, like publishing deletions.
+    const approvals = new ApiClient(
+      { url: target.url, token: target.token ?? "", projectId: detectProjectIdFromUrl(target.url) ?? "" },
+      { approval: approvalOptions(options as CommonOptions) },
+    );
+    await approvals.waitForApproval(applied.data?.approval as PendingApproval | undefined);
+    applied = await apply();
+  }
   if (!applied.ok) {
     if (applied.uncertain)
       throw new MigrationExit(
@@ -213,6 +239,10 @@ async function runPlannedMigration(input: {
     logger.warn(
       `The migration is committed, but follow-up work did not finish. Run: atmyapp migrate-status ${operationId} --reconcile`,
     );
+  if (plan.effects.changedResources.length && !options.json)
+    logger.warn(
+      "Stored content changed shape. The automatic website rebuild is built but not published, so the live site keeps working: update your site's code for the new fields, then run 'atmyapp hosting deploy'.",
+    );
   return { status: "applied", operationId, plan, result: applied.data };
 }
 
@@ -223,7 +253,7 @@ export function migrateCommand(): Command {
     )
     .option(
       "--dry-run",
-      "Compile the schema locally without contacting the server",
+      "Show the plan for the target environment without changing anything (offline: compile only)",
       false,
     )
     .option(
@@ -265,18 +295,6 @@ export function migrateCommand(): Command {
       try {
         logger.verbose_log(`Options: ${JSON.stringify(options)}`);
 
-        if (
-          options.dryRun &&
-          ((options.clearCollection?.length ?? 0) > 0 ||
-            (options.clearContent?.length ?? 0) > 0 ||
-            (options.clearColumn?.length ?? 0) > 0 ||
-            options.dangerouslyResolveAllConflicts)
-        ) {
-          throw new Error(
-            "Conflict resolution flags cannot be used with --dry-run because they require a real upload.",
-          );
-        }
-
         // Standard credentials (flags, ATMYAPP_CLI_*, browser login,
         // .ama/session.json); a dry run needs none.
         const config = withStandardConnection(
@@ -289,13 +307,16 @@ export function migrateCommand(): Command {
           `Loaded ${Object.keys(output.definitions).length} definitions from canonical schema.`,
         );
         saveOutputToFile(output, logger);
+        for (const hint of localizationHints(output)) logger.warn(hint);
         const operations = options.operations
           ? readOperationsFile(options.operations)
           : [];
 
-        if (options.dryRun) {
+        // A dry run plans against the target environment when it can reach
+        // it (planning writes nothing); offline, only the local compile ran.
+        if (options.dryRun && typeof (config as Record<string, unknown>).url !== "string") {
           logger.info(
-            "Dry run: the schema compiled locally. Run without --dry-run to plan against the target environment's content.",
+            "Dry run: the schema compiled locally. Connect a project ('atmyapp use') to preview the plan against its content.",
           );
           return;
         }
@@ -311,6 +332,11 @@ export function migrateCommand(): Command {
           logger,
         });
 
+        if (result === "legacy" && options.dryRun) {
+          logger.info("Dry run: this server can't preview migration plans; the schema compiled locally.");
+          if (options.json) printJson({ status: "dry-run", legacy: true });
+          return;
+        }
         if (result === "legacy") {
           if (operations.length)
             throw new Error(
@@ -326,7 +352,7 @@ export function migrateCommand(): Command {
         }
 
         const totalTime = ((Date.now() - startTime) / 1000).toFixed(2);
-        logger.success(`Migration completed in ${totalTime}s.`);
+        if (!options.dryRun) logger.success(`Migration completed in ${totalTime}s.`);
       } catch (error: unknown) {
         if (error instanceof MigrationExit) {
           if (options.json)

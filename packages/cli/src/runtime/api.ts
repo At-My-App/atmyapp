@@ -146,7 +146,14 @@ function errorFromResponse(status: number, body: ErrorBody | null, path: string,
     });
   }
   if (code === "named_session_limit") {
-    return new CliError(code, message, { status, exitCode: EXIT.session, details: { sessions: body?.sessions ?? [] } });
+    const sessions = (Array.isArray(body?.sessions) ? body.sessions : []) as Array<{ name?: unknown; expiresAt?: unknown }>;
+    return new CliError(code, message, {
+      status,
+      exitCode: EXIT.session,
+      details: { sessions },
+      lines: sessions.map((session) => `${String(session.name ?? "")}${session.expiresAt ? `  expires ${String(session.expiresAt)}` : ""}`),
+      fix: "Publish or discard a draft you no longer need (for a local space: 'atmyapp stage discard --space <name> --yes'), or wait for one to expire.",
+    });
   }
   if (code === "project_key_scope") {
     return new CliError("missing_scope", message, {
@@ -217,7 +224,18 @@ function errorFromResponse(status: number, body: ErrorBody | null, path: string,
     const details = body?.details ?? (body?.data && typeof body.data === "object" ? body.data as Record<string, unknown> : undefined);
     const exitCode = code === "hard-validation-failure" ? EXIT.validation : code === "commit-conflict" ? EXIT.conflict :
       code === "device_expired" || code === "device_denied" ? EXIT.auth : EXIT.error;
-    return new CliError(code, message, { status, details, exitCode });
+    const problems = (Array.isArray(details?.problems) ? details.problems : []) as Array<{ message?: unknown; fix?: unknown }>;
+    const updatable = problems.some((problem) => problem.fix === "update-schema");
+    return new CliError(code, message, {
+      status,
+      details,
+      exitCode,
+      ...(code === "hard-validation-failure" && problems.length
+        ? { lines: problems.map((problem) => String(problem.message ?? "")).filter(Boolean) }
+        : {}),
+      // Schema changes since the draft was saved (bug 65).
+      ...(updatable ? { fix: "Run 'atmyapp stage update-schema' to carry these changes onto the current schema." } : {}),
+    });
   }
   // Ownership is changed in the dashboard (§4.2.4): hand the person the page.
   if (code === "dashboard_required") {
@@ -379,7 +397,7 @@ export class ApiClient {
    * Polls the credential's own approval until the owner decides (§4.4.2 step
    * 4). Approved returns; denied, expired or the timeout throw.
    */
-  private async waitForApproval(pending: PendingApproval | undefined): Promise<void> {
+  async waitForApproval(pending: PendingApproval | undefined): Promise<void> {
     if (!pending?.id) throw new CliError("invalid_response", "The server asked for an approval without saying which.");
     const resume = this.approval.resume;
     const stop = (message: string) => needsPerson("approval", message, {

@@ -15,7 +15,20 @@ export function statusCommand(): Command {
         if (!value.available) console.log(chalk.gray(`  not available: ${value.reason}`));
         else console.log(table(value.items ?? [], columns));
       };
-      show("Websites", result.websites, ["name", "liveReleaseId", "publication"]);
+      show(
+        "Websites",
+        result.websites.available
+          ? {
+              ...result.websites,
+              items: result.websites.items.map((site) => ({
+                ...site,
+                // "live" names the content state; say so when newer code failed to build.
+                publication: site.latestBuild?.status === "failed" ? `${site.publication ?? ""} (latest build failed)` : site.publication,
+              })),
+            }
+          : result.websites,
+        ["name", "url", "liveReleaseId", "publication"],
+      );
       show("Domains needing attention", result.domains, ["hostname", "phase", "summary"]);
       show("Open drafts", result.drafts, ["name", "reviewState", "itemCount", "owner"]);
       if (result.next.length) {

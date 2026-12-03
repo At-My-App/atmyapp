@@ -1,7 +1,8 @@
 import chalk from "chalk";
 import { Command } from "commander";
 import { headCommit } from "../../runtime/pull";
-import { fetchRemoteSchema } from "../../runtime/schema";
+import { fetchRemoteSchema, localizationHints } from "../../runtime/schema";
+import type { SchemaDocument } from "@atmyapp/structure";
 import { ContentStore } from "../../runtime/store";
 import { EXIT, toCliError } from "../../runtime/errors";
 import type { CheckStatus, DoctorCheck, DoctorResult } from "../../runtime/schemas/commands";
@@ -65,9 +66,13 @@ export function doctorCommand(): Command {
           const { api } = connection;
 
           let remoteNames: string[] | null = null;
+          let platformNames: string[] = [];
           try {
             const schema = await fetchRemoteSchema(api);
             remoteNames = Object.keys(schema.document.definitions);
+            // The platform adds system configs (website metadata) and keeps
+            // them when a schema file omits them, so only declared ones count.
+            platformNames = remoteNames.filter((name) => schema.document.definitions[name]?.kind === "system_config");
             add({ name: "remote-schema", status: "ok", message: `The project has a schema with ${remoteNames.length} definitions.` });
           } catch (raw) {
             const error = toCliError(raw);
@@ -84,7 +89,7 @@ export function doctorCommand(): Command {
               const local = await loadCanonicalSchemaFile(schemaFile, silent);
               const localNames = Object.keys(local.definitions ?? {});
               const onlyLocal = localNames.filter((name) => !remoteNames!.includes(name));
-              const onlyRemote = remoteNames.filter((name) => !localNames.includes(name));
+              const onlyRemote = remoteNames.filter((name) => !localNames.includes(name) && !platformNames.includes(name));
               add(
                 onlyLocal.length || onlyRemote.length
                   ? {
@@ -96,6 +101,15 @@ export function doctorCommand(): Command {
                     }
                   : { name: "local-schema", status: "ok", message: "The local schema has the same definitions as the project." },
               );
+              const hints = localizationHints(local as SchemaDocument);
+              if (hints.length)
+                add({
+                  name: "translations",
+                  status: "warn",
+                  message: hints.join(" "),
+                  fix: "Mark each definition and text field to translate with localize: true, then run 'atmyapp migrate'.",
+                  details: { hints },
+                });
             } catch (raw) {
               add({ name: "local-schema", status: "fail", message: `The local schema did not load: ${toCliError(raw).message}` });
             }

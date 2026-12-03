@@ -1,7 +1,9 @@
 ---
 import JokeCard from "../components/JokeCard.astro";
-import { jokes, siteSettings } from "../data/jokes";
+import { loadContent } from "../data/content";
 import BaseLayout from "../layouts/BaseLayout.astro";
+
+const { siteSettings, jokes } = await loadContent(Astro);
 ---
 
 <BaseLayout title={`Archive | ${siteSettings.title}`} description="Previous jokes from the AtMyApp starter.">
@@ -14,7 +16,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         Joke archive
       </h1>
       <p class="mt-5 text-lg leading-8 text-[var(--ama-muted)]">
-        This page renders a small collection. In a real project, these records can come from AtMyApp.
+        This page lists the jokes collection.
       </p>
     </div>
     <div class="mt-10 grid gap-5 lg:grid-cols-3">

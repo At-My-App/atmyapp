@@ -1,3 +1,4 @@
+import { parse as parseDomain } from "tldts";
 import { z } from "zod";
 import type { ApiClient } from "./api";
 import { CliError, EXIT, needsPerson, stillPending } from "./errors";
@@ -100,6 +101,30 @@ function read<T>(schema: z.ZodType<T>, raw: unknown): T {
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new CliError("invalid_response", "The server returned an unexpected domain response.");
   return parsed.data;
+}
+
+/** Registrable domains AtMyApp operates; keep in sync with the server's hostname.ts. */
+const PLATFORM_DOMAINS = new Set(["atmyapp.com", "atmyapp.site"]);
+
+/**
+ * A hostname a customer can connect, by the server's rules: a subdomain
+ * (www.example.com, not example.com) of a real public domain that AtMyApp
+ * doesn't operate. `--dry-run` reports what the server would refuse.
+ */
+export function claimableHostname(input: string): string {
+  const hostname = normalizeHostname(input);
+  const parsed = parseDomain(hostname, { allowPrivateDomains: true });
+  if (parsed.isIp || !parsed.domain || !parsed.subdomain || (!parsed.isIcann && !parsed.isPrivate))
+    throw new CliError("invalid_hostname", `'${hostname}' is a root domain; connect a subdomain of it.`, {
+      exitCode: EXIT.usage,
+      fix: `Use www.${parsed.domain ?? hostname} instead, and forward the root domain to it at your DNS provider.`,
+    });
+  if (PLATFORM_DOMAINS.has(parsed.domain))
+    throw new CliError("invalid_hostname", `'${hostname}' belongs to AtMyApp.`, {
+      exitCode: EXIT.usage,
+      fix: "Use a domain you own, such as www.example.com.",
+    });
+  return hostname;
 }
 
 /** `https://WWW.Example.com/` → `www.example.com`. */
@@ -313,8 +338,8 @@ async function resolveDeployment(api: ApiClient, wanted?: string): Promise<{ id:
  * is `already_exists` with the difference.
  */
 export async function addDomain(api: ApiClient, input: string, options: { deployment?: string; dryRun?: boolean } = {}) {
-  // The server rejects bare domains (example.com) and explains to use www.
-  const hostname = normalizeHostname(input);
+  // The same rules as the server, so --dry-run reports what it would refuse.
+  const hostname = claimableHostname(input);
   const { domains } = await listDomains(api);
   const existing = domains.find((domain) => domain.hostname === hostname) ?? null;
   // An existing domain keeps its website unless --deployment names one.

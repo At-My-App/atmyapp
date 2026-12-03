@@ -15,12 +15,15 @@ import {
   stageConflicts,
   stagePreview,
   stageStatus,
+  syncAfterPublish,
+  updateDraftSchema,
   undoStage,
 } from "../../runtime/sessions";
-import { draftSchemaWarnings } from "../../runtime/compile";
+import { describeItemKey, draftSchemaWarnings } from "../../runtime/compile";
+import { renderInspection, renderProblems, renderStageDiff } from "./draftOutput";
 import { stageCommit } from "../../runtime/publish";
 import { waitTimeout } from "../../runtime/duration";
-import { connect, printValue, runAction, table } from "../output";
+import { connect, runAction, table } from "../output";
 import { confirm, draftOptions, maybeConnect, workFor, type DraftOptions } from "./draftOptions";
 
 function printOutdated(items: Array<{ ref: string; locales: string[] }>) {
@@ -48,7 +51,8 @@ export function stageCommand() {
             shown = true;
           };
           try {
-            return await stageCommit(connect(options).api, workFor(options), {
+            const { api } = connect(options);
+            const result = await stageCommit(api, workFor(options), {
               ...options, terminal: Boolean(process.stdin.isTTY),
               confirmWarnings: async (issues) => {
                 printWarnings(issues);
@@ -57,6 +61,7 @@ export function stageCommand() {
                 finally { terminal.close(); }
               },
             });
+            return result.dryRun ? result : { ...result, localCopy: await syncAfterPublish(api) };
           } catch (error) {
             if (!json && !shown && error instanceof CliError && error.code === "needs_confirmation" && Array.isArray(error.details?.issues)) {
               printWarnings(error.details.issues);
@@ -65,14 +70,45 @@ export function stageCommand() {
           }
         },
         (result, { logger }) => {
-          if (result.dryRun) printValue(result.inspection);
-          else logger.info("Published " + result.commitSha + " (projection " + result.projection + ").");
+          if (result.dryRun) {
+            renderInspection(result.inspection);
+            if (result.mergeable.length)
+              logger.info(`Publishing first merges newer published changes into ${result.mergeable.length} item(s); no field conflicts.`);
+          } else {
+            if (result.merged.length)
+              logger.info(`Merged newer published changes into ${result.merged.length} item(s); no field conflicts.`);
+            logger.info("Published " + result.commitSha + " (projection " + result.projection + ").");
+            if (result.localCopy?.note) logger.warn(result.localCopy.note);
+            else if (result.localCopy) logger.info("Updated the local copy; this space can be used for new edits.");
+          }
+        })))
+    .addCommand(draftOptions(new Command("update-schema"), { write: true })
+      .description("Carry draft changes saved before a schema change onto the current schema")
+      .addHelpText("after", "\nRenames recorded by 'atmyapp migrate' are replayed on your changes; anything published meanwhile is kept for review.\n\nExample: atmyapp stage update-schema --dry-run")
+      .action((options: DraftOptions) => runAction(options,
+        () => updateDraftSchema(connect(options).api, workFor(options), options.dryRun),
+        (result) => {
+          if (!result.blocked.length) return console.log("No draft items are blocked by a schema change.");
+          if (result.dryRun || !result.result) {
+            console.log(`Would update ${result.blocked.length} item(s):`);
+            for (const key of result.blocked) console.log(`  ${describeItemKey(key)}`);
+            return;
+          }
+          if (result.result.status === "changed")
+            return console.error("The draft or published content changed while checking. Run the command again.");
+          for (const key of result.result.updated) console.log(`Updated ${describeItemKey(key)}`);
+          for (const key of result.result.renamesUnknown)
+            console.error(`Check the field names of ${describeItemKey(key)}: an earlier migration didn't record its renames.`);
+          for (const key of result.result.unsupported)
+            console.error(`${describeItemKey(key)} can't be carried over automatically. Discard it ('atmyapp content rm' or the dashboard) and make it again.`);
+          if (result.result.updated.length)
+            console.log("Review with 'atmyapp stage commit --dry-run' before publishing.");
         })))
     .addCommand(draftOptions(new Command("conflicts"))
       .description("Inspect conflicts between a named draft and current published content")
       .addHelpText("after", "\nExample: atmyapp stage conflicts --json")
       .action((options: DraftOptions) => runAction(options,
-        () => stageConflicts(connect(options).api, workFor(options)), printValue)))
+        () => stageConflicts(connect(options).api, workFor(options)), renderProblems)))
 
     .addCommand(
       draftOptions(new Command("push"), { write: true })
@@ -167,12 +203,7 @@ export function stageCommand() {
           runAction(
             options,
             async () => stageDiff(connect(options).api, workFor(options), ref),
-            (result) => {
-              for (const item of result.items) {
-                console.log(`${item.change} ${item.itemKey}`);
-                for (const field of item.fields) console.log(`  ${field.label}: ${field.change}`);
-              }
-            },
+            renderStageDiff,
           ),
         ),
     )
@@ -185,7 +216,11 @@ export function stageCommand() {
           runAction(
             options,
             async () => undoStage(connect(options).api, workFor(options), stepId, options.dryRun),
-            printValue,
+            (result) => {
+              if (result.dryRun) return console.log(`Would undo ${result.stepId ? `step ${result.stepId}` : "the last saved step"} of ${result.sessionId}.`);
+              console.log(`Undid step ${"stepId" in result ? result.stepId : ""}.`);
+              for (const key of "restoredItemKeys" in result ? result.restoredItemKeys : []) console.log(`  restored ${describeItemKey(key)}`);
+            },
           ),
         ),
     )
@@ -201,7 +236,12 @@ export function stageCommand() {
               await confirm(options, "Discard this space's named draft?");
               return discardStage(connect(options).api, work, options.dryRun);
             },
-            printValue,
+            (result) =>
+              console.log(
+                result.dryRun
+                  ? `Would discard ${result.sessionId}. Local files stay as they are.`
+                  : `Discarded ${result.sessionId}. Local files stay as they are; 'atmyapp stage push' starts a new draft.`,
+              ),
           ),
         ),
     )
@@ -243,7 +283,8 @@ export function stageCommand() {
           runAction(
             options,
             async () => extendSession(connect(options).api, workFor(options), parseTtl(options.ttl), options.dryRun),
-            printValue,
+            (result) =>
+              console.log(result.session ? `${result.sessionId} now expires ${result.session.expiresAt}.` : `Would extend ${result.sessionId} by ${options.ttl}.`),
           ),
         ),
     )

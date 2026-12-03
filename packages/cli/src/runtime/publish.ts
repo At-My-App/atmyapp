@@ -9,6 +9,12 @@ import { readSpace, withSpace } from "./spaces";
 import type { WorkingCopy } from "./workingCopy";
 
 const issueSchema = z.looseObject({ code: z.string().optional(), message: z.string().optional() });
+const reviewSchema = z.looseObject({
+  itemKey: z.string(),
+  itemRevision: z.int(),
+  needsMerge: z.boolean().optional(),
+  fields: z.array(z.looseObject({ choice: z.string().optional() })).optional(),
+});
 const inspectionSchema = z.object({
   ready: z.boolean(),
   headSha: z.string(),
@@ -16,7 +22,41 @@ const inspectionSchema = z.object({
   conflictCount: z.int(),
   problems: z.array(issueSchema),
   warnings: z.array(issueSchema).optional(),
+  items: z.array(reviewSchema).optional(),
 });
+type Inspection = z.infer<typeof inspectionSchema>;
+
+function readInspection(raw: unknown): Inspection {
+  const inspection = inspectionSchema.safeParse(raw);
+  if (!inspection.success) throw new CliError("invalid_response", "The server returned an invalid publication inspection.");
+  return inspection.data;
+}
+
+/** Items whose newer published changes merge without a conflict, so only need saving. */
+function cleanMerges(inspection: Inspection) {
+  if (inspection.problems.length || inspection.conflictCount) return [];
+  return (inspection.items ?? []).filter((item) => item.needsMerge && (item.fields ?? []).every((field) => field.choice));
+}
+
+/**
+ * When content was published after this draft was saved, but no field
+ * conflicts, the server needs the merged value saved before it publishes, as
+ * the dashboard's review does. Conflicts are left for 'stage conflicts'.
+ */
+async function saveCleanMerges(api: ApiClient, scope: object): Promise<string[]> {
+  let inspection = readInspection(await api.json("POST", "staging/inspect", { body: { scope } }));
+  const merged: string[] = [];
+  for (let pending = cleanMerges(inspection)[0]; pending && merged.length < 200; pending = cleanMerges(inspection)[0]) {
+    inspection = readInspection(await api.json("POST", "staging/resolve", {
+      body: {
+        scope, operationId: randomUUID(), sessionRevision: inspection.sessionRevision, headSha: inspection.headSha,
+        itemKey: pending.itemKey, itemRevision: pending.itemRevision, choices: [],
+      },
+    }));
+    merged.push(pending.itemKey);
+  }
+  return merged;
+}
 const receiptSchema = z.object({
   committed: z.literal(true),
   receipt: z.object({ operationId: z.string(), commitSha: z.string(), projected: z.boolean() }),
@@ -35,10 +75,17 @@ const warningSchema = z.object({
 });
 
 export const stageCommitResultSchema = z.discriminatedUnion("dryRun", [
-  z.object({ dryRun: z.literal(true), sessionId: sessionIdSchema, inspection: inspectionSchema }),
+  z.object({
+    dryRun: z.literal(true), sessionId: sessionIdSchema, inspection: inspectionSchema,
+    /** Items whose newer published changes a real publish merges first. */
+    mergeable: z.array(z.string()),
+  }),
   z.object({
     dryRun: z.literal(false), sessionId: sessionIdSchema, operationId: z.string(), commitSha: z.string(),
     projection: z.enum(["projected", "pending"]), remainingItemCount: z.int().nonnegative(),
+    merged: z.array(z.string()),
+    /** Whether the local published copy was updated and the space cleared. */
+    localCopy: z.object({ pulled: z.boolean(), note: z.string().optional() }).optional(),
   }),
 ]);
 
@@ -74,11 +121,14 @@ export async function stageCommit(
   const makeScope = (sessionId: string) => ({ kind: "named", branch: "main", sessionId });
   if (options.dryRun) {
     const sessionId = requireLink(readSpace(work.store, work.name));
-    const inspection = inspectionSchema.safeParse(await api.json("POST", "staging/inspect", {
+    const inspection = readInspection(await api.json("POST", "staging/inspect", {
       body: { scope: makeScope(sessionId) },
     }));
-    if (!inspection.success) throw new CliError("invalid_response", "The server returned an invalid publication inspection.");
-    return { dryRun: true, sessionId, inspection: inspection.data };
+    const mergeable = cleanMerges(inspection).map((item) => item.itemKey);
+    // The merges a publish saves first are not a reason it cannot publish.
+    const ready = inspection.ready || (mergeable.length > 0 && !inspection.problems.length && !inspection.conflictCount &&
+      (inspection.items ?? []).every((item) => !item.needsMerge || mergeable.includes(item.itemKey)));
+    return { dryRun: true, sessionId, inspection: { ...inspection, ready }, mergeable };
   }
   if (options.operationId !== undefined && !/^[A-Za-z0-9_-]{1,100}$/.test(options.operationId)) {
     throw new CliError("invalid_operation_id", "Choose an operation ID containing only letters, numbers, hyphens, or underscores.", { exitCode: EXIT.usage });
@@ -117,6 +167,7 @@ export async function stageCommit(
     };
     persist();
     try {
+      const merged = journal.completed ? [] : await saveCleanMerges(api, makeScope(sessionId));
       let result: z.infer<typeof receiptSchema>;
       try {
         result = await commit();
@@ -146,6 +197,7 @@ export async function stageCommit(
       return {
         dryRun: false, sessionId, operationId: journal.operationId, commitSha: result.receipt.commitSha,
         projection: result.receipt.projected ? "projected" : "pending", remainingItemCount: result.remainingItemCount,
+        merged,
       };
     } catch (error) {
       if (error instanceof CliError && (["hard-validation-failure", "commit-conflict", "stale-resolutions-token"].includes(error.code) ||

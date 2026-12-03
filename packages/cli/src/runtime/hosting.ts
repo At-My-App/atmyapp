@@ -9,6 +9,8 @@ const statusSchema = z.enum(["pending", "running", "ready", "failed", "archived"
 const deploymentSchema = z.object({
   id: z.string(), name: z.string(), build_preset_id: z.string(), active_release_id: z.string().nullish(),
   auto_rebuild_on_storage_change: z.boolean().optional(), auto_promote_on_release: z.boolean().optional(),
+  /** The website's AtMyApp address (servers from December 2026). */
+  hosting_url: z.string().nullish(),
 });
 const releaseSchema = z.object({
   id: z.string(), deployment_id: z.string(), status: statusSchema, build_preset_id: z.string().optional(),
@@ -30,7 +32,14 @@ const promoteSchema = z.object({
   propagation: z.unknown(),
 });
 export const hostingStatusSchema = z.object({
-  deployments: z.array(deploymentSchema.extend({ activeRelease: releaseSchema.nullable(), buildPreset: presetSchema.nullable() })),
+  deployments: z.array(deploymentSchema.extend({
+    activeRelease: releaseSchema.nullable(),
+    /** The newest build, which may have failed or still be running. */
+    latestRelease: releaseSchema.nullable(),
+    buildPreset: presetSchema.nullable(),
+    /** Where the website can be opened: its active custom domain, else its AtMyApp address. */
+    url: z.string().nullable(),
+  })),
   domains: z.array(domainSchema), publication: publicationSchema,
 });
 export const hostingDeploySchema = z.discriminatedUnion("dryRun", [
@@ -95,18 +104,34 @@ export async function hostingStatus(api: ApiClient, contentCommit?: string): Pro
     api.json("GET", "domains", { signal: apiTimeout() }),
     api.json("GET", "deployments/publication-status", { query: { contentCommit }, signal: apiTimeout() }),
   ]);
+  const domainRows = read(z.array(domainSchema), domains);
   const details = await Promise.all(rows.map(async (deployment) => {
-    const [activeRelease, preset] = await Promise.all([
+    const [activeRelease, preset, releases] = await Promise.all([
       deployment.active_release_id ? getRelease(api, deployment.id, deployment.active_release_id, { allowMissing: true }) : null,
       api.json("GET", "build-presets/" + segment(deployment.build_preset_id), { allow: [404], signal: apiTimeout() }),
+      // Optional detail: a key that can't list releases still gets the rest.
+      api.json("GET", deploymentRoute(deployment.id) + "/releases", { signal: apiTimeout() }).catch(() => null),
     ]);
+    const domain = domainRows.find((row) => row.deploymentId === deployment.id && row.status === "active");
     return {
       ...deployment,
       activeRelease,
+      latestRelease: newest(hostingReleasesSchema.safeParse(releases).data?.releases ?? []),
       buildPreset: preset === null ? null : read(z.object({ build_preset: presetSchema }), preset).build_preset,
+      url: domain ? `https://${domain.hostname}` : deployment.hosting_url ?? null,
     };
   }));
-  return { deployments: details, domains: read(z.array(domainSchema), domains), publication: read(publicationSchema, publication) };
+  return { deployments: details, domains: domainRows, publication: read(publicationSchema, publication) };
+}
+
+function newest(releases: Release[]): Release | null {
+  return [...releases].sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))[0] ?? null;
+}
+
+/** A newer build than the live one failed, so the site still shows older code. */
+export function failedLatestBuild(deployment: { active_release_id?: string | null; latestRelease: Release | null }): Release | null {
+  const latest = deployment.latestRelease;
+  return latest && latest.status === "failed" && latest.id !== deployment.active_release_id ? latest : null;
 }
 
 export async function hostingReleases(api: ApiClient, deploymentId?: string): Promise<z.infer<typeof hostingReleasesSchema>> {
@@ -146,6 +171,26 @@ async function buildFailure(api: ApiClient, release: Release, timeout = 5000): P
   });
 }
 
+const websiteRecordSchema = z.object({
+  website: z.looseObject({ build_preset_id: z.string().nullish() }).nullable(),
+});
+
+/**
+ * 'projects website connect' prepares the build preset but, like the
+ * dashboard, leaves the website itself to the first deploy ("go live"), so
+ * nothing builds before the developer asks. That deploy creates it here.
+ */
+async function goLiveDeployment(api: ApiClient, dryRun?: boolean): Promise<Deployment | null> {
+  const record = read(websiteRecordSchema, await api.json("GET", "website", { signal: apiTimeout() }));
+  const presetId = record.website?.build_preset_id;
+  if (!presetId) return null;
+  const website = { name: "Production", build_preset_id: presetId };
+  if (dryRun) return { id: "", ...website, active_release_id: null };
+  return read(z.object({ deployment: deploymentSchema }), await api.json("POST", "deployments", {
+    body: { ...website, preview_visibility: "public" }, signal: apiTimeout(),
+  })).deployment;
+}
+
 export async function hostingDeploy(api: ApiClient, options: {
   deploymentId?: string; wait?: boolean; timeoutMs?: number; dryRun?: boolean;
   /** false: build only; the release waits for 'hosting promote' (E37). */
@@ -154,7 +199,13 @@ export async function hostingDeploy(api: ApiClient, options: {
   onRelease?: (id: string) => void;
 } = {}): Promise<z.infer<typeof hostingDeploySchema>> {
   const rows = await deployments(api, options.deploymentId);
-  if (!rows.length) throw new CliError("deployment_required", "This project has no website deployment.");
+  if (!rows.length && !options.deploymentId) {
+    const created = await goLiveDeployment(api, options.dryRun);
+    if (created) rows.push(created);
+  }
+  if (!rows.length) throw new CliError("deployment_required", "This project has no website yet.", {
+    fix: "Set it up with 'atmyapp projects website connect --repo <owner/repo|name>', then deploy again.",
+  });
   if (rows.length > 1) throw new CliError("deployment_required", "Choose a website deployment with --deployment.", {
     exitCode: EXIT.usage, details: { deployments: rows.map(({ id, name }) => ({ id, name })) },
   });

@@ -4,6 +4,7 @@ import {
   checkDomain,
   domainSetup,
   editDomain,
+  claimableHostname,
   normalizeHostname,
   removeDomain,
   showDomain,
@@ -64,6 +65,15 @@ test("normalizes what people paste as a hostname", () => {
   expect(normalizeHostname(" https://WWW.Example.com/about ")).toBe("www.example.com");
   expect(normalizeHostname("shop.example.co.uk.")).toBe("shop.example.co.uk");
   expect(() => normalizeHostname("not a domain")).toThrow(/valid domain/);
+});
+
+test("applies the server's rules before a dry run says a domain can be added", () => {
+  expect(claimableHostname("https://WWW.Example.com/")).toBe("www.example.com");
+  expect(claimableHostname("shop.example.co.uk")).toBe("shop.example.co.uk");
+  for (const root of ["example.com", "example.co.uk"])
+    expect(() => claimableHostname(root)).toThrow(/root domain/);
+  for (const platform of ["atmyapp.com", "www.atmyapp.com", "p-1-preview.atmyapp.com", "x.atmyapp.site"])
+    expect(() => claimableHostname(platform)).toThrow(/AtMyApp|root domain/);
 });
 
 test("explains each phase with the records and what to do next", () => {

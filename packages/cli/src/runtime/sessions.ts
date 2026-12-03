@@ -28,7 +28,8 @@ import {
   WorkingCopy,
   workSummary,
 } from "./workingCopy";
-import type { ContentStore } from "./store";
+import { ContentStore } from "./store";
+import { pullContent } from "./pull";
 
 export const sessionIdSchema = z.string().regex(/^ns_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
 export const reviewStateSchema = z.enum(["open", "in_review", "sent_back"]);
@@ -158,11 +159,8 @@ export function requireLink(space: SpaceFile): string {
   return space.session.sessionId;
 }
 
-const sessionError = (code: string, message: string) =>
-  new CliError(code, message, {
-    exitCode: EXIT.session,
-    fix: "Check 'atmyapp stage status'.",
-  });
+const sessionError = (code: string, message: string, fix = "Check 'atmyapp stage status'.") =>
+  new CliError(code, message, { exitCode: EXIT.session, fix });
 
 function checkWritable(session: NamedSession) {
   if (session.status !== "active") throw sessionError("session_expired", "The named draft has ended.");
@@ -296,10 +294,16 @@ async function submitBatch(
   }
   if (status.state === "saved" && status.receipt) return status.receipt;
   if (["queued", "preparing", "storing", "retry_wait"].includes(status.state))
-    throw new CliError("stage_pending", "The draft save is still processing.", {
-      details: { operationId: journal.operationId },
-      fix: `Run 'atmyapp stage push --operation-id ${journal.operationId}'.`,
-    });
+    throw new CliError(
+      "stage_pending",
+      status.lastFailure
+        ? `The draft save is still retrying. The last attempt failed: ${status.lastFailure.message}`
+        : "The draft save is still processing.",
+      {
+        details: { operationId: journal.operationId, state: status.state, failure: status.lastFailure },
+        fix: `Run 'atmyapp stage push --operation-id ${journal.operationId}' to keep waiting.`,
+      },
+    );
   throw statusFailure(status, journal.operationId);
 }
 
@@ -362,10 +366,13 @@ export async function push(work: WorkingCopy, api: ApiClient | undefined, option
     const changed = selectWorkItems(work, work.itemStates(space), refs).filter(
       (item) => !["published", "remote-changed", "staged"].includes(item.state),
     );
-    if (changed.some((item) => item.state === "conflict"))
-      throw new CliError("conflict", "Published content changed in this space.", {
+    const conflicting = changed.filter((item) => item.state === "conflict");
+    if (conflicting.length)
+      throw new CliError("conflict", "Published content changed since you edited these items.", {
         exitCode: EXIT.conflict,
-        details: { items: changed.filter((item) => item.state === "conflict").map(workSummary) },
+        details: { items: conflicting.map(workSummary) },
+        lines: conflicting.map((item) => formatRef(item.ref)),
+        fix: "Run 'atmyapp content refresh' to merge the published changes, then push again.",
       });
     return changed;
   };
@@ -393,6 +400,7 @@ export async function push(work: WorkingCopy, api: ApiClient | undefined, option
           throw sessionError(
             "session_published",
             "This draft was published. Pull the published content before pushing again.",
+            "Run 'atmyapp content pull': it updates the published copy and clears this space's published edits.",
           );
         }
         checkWritable(session);
@@ -814,6 +822,66 @@ export async function reconcilePublishedSpaces(api: ApiClient, store: ContentSto
       else if (changed) writeSpace(store, space);
     });
   }
+}
+
+/**
+ * Update the local published copy and clear the spaces whose drafts were
+ * published, so they can be used again. Never fails: the content is already
+ * published, so a problem here only leaves the local copy behind.
+ */
+export async function syncAfterPublish(api: ApiClient, store = new ContentStore()): Promise<{ pulled: boolean; note?: string }> {
+  try {
+    await pullContent(api, { store });
+    await reconcilePublishedSpaces(api, store);
+    return { pulled: true };
+  } catch (error) {
+    return {
+      pulled: false,
+      note: `The local copy was not updated (${error instanceof Error ? error.message : String(error)}). Run 'atmyapp content pull'.`,
+    };
+  }
+}
+
+export const schemaUpdateResultSchema = z.object({
+  status: z.enum(["updated", "changed"]),
+  updated: z.array(z.string()),
+  renamesUnknown: z.array(z.string()),
+  unsupported: z.array(z.string()),
+});
+
+/**
+ * Carries draft items blocked by a schema change onto the current schema on
+ * the server (renames recorded by migrations are replayed), then brings the
+ * updated values into the space (bug 65).
+ */
+export async function updateDraftSchema(api: ApiClient, work: WorkingCopy, dryRun = false) {
+  assertProject(api, work);
+  const sessionId = requireLink(readSpace(work.store, work.name));
+  const draftScope = scope(sessionId);
+  const inspection = response(
+    z.looseObject({
+      sessionRevision: z.int(),
+      headSha: z.string(),
+      problems: z.array(z.looseObject({ itemKey: z.string().optional(), fix: z.string().optional(), message: z.string().optional() })),
+    }),
+    await api.json("POST", "staging/inspect", { body: { scope: draftScope } }),
+  );
+  const blocked = inspection.problems.filter((problem) => problem.fix === "update-schema" && problem.itemKey).map((problem) => problem.itemKey!);
+  if (dryRun || !blocked.length)
+    return { dryRun, sessionId, blocked, result: undefined, pulled: [] as string[] };
+  const result = response(
+    schemaUpdateResultSchema,
+    await api.json("POST", "staging/update-schema", {
+      body: {
+        scope: draftScope,
+        operationId: "update-schema-" + randomUUID(),
+        sessionRevision: inspection.sessionRevision,
+        headSha: inspection.headSha,
+      },
+    }),
+  );
+  const pulled = result.updated.length ? (await pullSession(api, work)).items : [];
+  return { dryRun, sessionId, blocked, result, pulled };
 }
 
 export const stageConflictSchema = z.object({

@@ -130,6 +130,12 @@ describe("projects", () => {
   it("explains where it can't create, and hands quota refusals to a person", async () => {
     const none = account(({ path }) => path.endsWith("/project-creation") ? ok({ destinations: [] }) : ok({ projects }));
     await expect(createProject(none.api, { name: "X", org: "bella" })).rejects.toMatchObject({ code: "organization_not_found", exitCode: 2 });
+    const disabled = account(({ path }) => path.endsWith("/project-creation")
+      ? ok({ destinations: [], unavailable: [{ id: "org1", name: "Org1Test", reason: "creation_disabled" }] })
+      : ok({ projects }));
+    await expect(createProject(disabled.api, { name: "X", org: "org1test" })).rejects.toMatchObject({
+      code: "creation_disabled", message: "Creating projects isn't turned on for Org1Test.", fix: expect.stringContaining("Contact AtMyApp"),
+    });
 
     const full = account(({ method, path }) => {
       if (path.endsWith("/project-creation")) return ok({ destinations: [{ id: "dino", name: "Dino", via: "partner", partner: { id: "acme", name: "Acme" }, limitReached: false }] });
@@ -159,5 +165,28 @@ describe("status", () => {
     expect(result.websites).toMatchObject({ available: true, items: [{ name: "Main", liveReleaseId: null }] });
     expect(result.drafts).toMatchObject({ available: false });
     expect(result.next).toEqual([expect.objectContaining({ command: "atmyapp hosting deploy --deployment dep1 --wait" })]);
+  });
+
+  it("gives the site's address and warns when the newest build failed after going live", async () => {
+    const api = new ApiClient({ token: "ama_pk_" + "x".repeat(32), projectId: "site", url: "https://api.test/v0/projects/site" }, {
+      fetch: async (url) => {
+        const route = new URL(String(url)).pathname.replace("/v0/projects/site/", "");
+        const release = (id: string, status: string, created_at: string) => ({ id, deployment_id: "dep1", status, created_at });
+        if (route === "deployments")
+          return plain({ deployments: [{ id: "dep1", name: "Main", build_preset_id: "p1", active_release_id: "r1", hosting_url: "https://hosting.atmyapp.com/site/dep1" }] });
+        if (route === "deployments/publication-status") return ok({ contentCommit: "c", websites: [{ deploymentId: "dep1", state: "live", liveReleaseId: "r1" }] });
+        if (route === "deployments/dep1/releases") return plain({ releases: [release("r1", "ready", "2026-12-01"), release("r2", "failed", "2026-12-02")] });
+        if (route === "deployments/dep1/releases/r1") return plain({ release: release("r1", "ready", "2026-12-01") });
+        if (route === "domains") return ok([]);
+        if (route.startsWith("build-presets/")) return plain({ build_preset: { id: "p1", name: "Astro" } });
+        return ok([]);
+      },
+    });
+    const result = await projectStatus(api);
+    expect(result.websites).toMatchObject({
+      available: true,
+      items: [{ url: "https://hosting.atmyapp.com/site/dep1", liveReleaseId: "r1", latestBuild: { id: "r2", status: "failed" } }],
+    });
+    expect(result.next).toContainEqual(expect.objectContaining({ command: "atmyapp hosting logs r2" }));
   });
 });

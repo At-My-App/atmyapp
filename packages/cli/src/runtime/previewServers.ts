@@ -367,9 +367,15 @@ export async function sharePreview(api: ApiClient, options: { website?: string; 
 
 export async function listShareLinks(api: ApiClient, options: { website?: string }) {
   const website = await resolveWebsite(api, options.website);
-  const data = read(z.object({ canShare: z.boolean(), links: z.array(z.looseObject({ id: z.string() })) }),
+  const data = read(z.object({ canShare: z.boolean(), links: z.array(z.looseObject({ id: z.string(), status: z.string().optional(), releaseId: z.string().optional() })) }),
     await api.json("GET", "preview-links", { query: { deploymentId: website.id }, signal: timeout() }), "share links");
-  return { website: { id: website.id, name: website.name }, ...data };
+  // A link shows the build it was made for, never a later one: say whether that is still the live build.
+  const live = typeof website.active_release_id === "string" ? website.active_release_id : null;
+  const links = data.links.map((link) => ({
+    ...link,
+    build: !link.releaseId ? null : link.releaseId === live ? "live" : "older",
+  }));
+  return { website: { id: website.id, name: website.name, liveReleaseId: live }, canShare: data.canShare, links };
 }
 
 export async function revokeShareLink(api: ApiClient, linkId: string) {

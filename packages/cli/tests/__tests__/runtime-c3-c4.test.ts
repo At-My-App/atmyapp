@@ -10,6 +10,9 @@ import { push, stageConflicts } from "../../src/runtime/sessions";
 import { readSpace } from "../../src/runtime/spaces";
 import { editLocalContent, WorkingCopy } from "../../src/runtime/workingCopy";
 import { draftFixture, FakeDraftApi } from "../helpers/named-drafts";
+import { defineCollection, defineDocument, defineSchema, s } from "@atmyapp/structure";
+import { contentFingerprint as fingerprint } from "../../src/runtime/fingerprint";
+import { unwrapFileVariant } from "../../src/runtime/content";
 
 let cwd: string;
 beforeEach(() => {
@@ -140,4 +143,52 @@ test("an import with only stale source hashes leaves the variant untouched", asy
     outdated: [{ pointer: "/title" }],
   });
   expect(work.variant(work.describe("doc:home@pl"))).toBeUndefined();
+});
+
+test("a translation pulled in the read API's wrapper opens as the overlay it is", async () => {
+  const { work, store } = draftFixture(cwd);
+  store.writeJson(store.fileVariantPath("home.json", "pl"), {
+    mode: "overlay",
+    status: "current",
+    sourceHashes: { "content.title": '"Old homepage"' },
+    data: { content: { title: "Stara strona", blocks: [{ _key: "n_existing", heading: "Blok" }] } },
+  });
+  const fresh = new WorkingCopy(store, "release");
+  expect(fresh.variant(fresh.describe("doc:home@pl"), store.published)?.data).toEqual({
+    title: "Stara strona",
+    blocks: [{ _key: "n_existing", heading: "Blok" }],
+  });
+  const edit = await editTranslation(fresh, "doc:home", { locale: "pl" });
+  expect(JSON.parse(fs.readFileSync(edit.file, "utf8"))).toMatchObject({
+    title: "Stara strona",
+    blocks: [{ _key: "n_existing", heading: "Blok" }],
+  });
+  expect(unwrapFileVariant({ mode: "replace", status: "current", sourceHashes: {}, data: { raw: "Tekst" } }).data).toBe("Tekst");
+});
+
+test("an entry translation ignores the id a pulled entry carries beside its fields", async () => {
+  const { store, manifest } = draftFixture(cwd);
+  store.writeSchema(
+    defineSchema({
+      localization: { enabled: true },
+      definitions: {
+        home: defineDocument({ fields: { title: s.string() } }),
+        posts: defineCollection({ localize: true, fields: { title: s.string({ localize: true }), order: s.order() } }),
+      },
+    }),
+  );
+  // The pull reads entries with the server's `with-id` plugin.
+  const data = { title: "first", order: 1024, id: "first" };
+  manifest.collections.posts.entries.first = {
+    sha256: store.writeJson(store.entryPath("posts", "first"), { id: "first", data }),
+    fingerprint: fingerprint("entry", data),
+  };
+  store.writeManifest(manifest);
+  const work = new WorkingCopy(store, "release");
+  const edit = await editTranslation(work, "entry:posts/first", { locale: "pl" });
+  const opened = JSON.parse(fs.readFileSync(edit.file, "utf8"));
+  expect(opened).toEqual({ title: "first", order: 1024 });
+  store.writeJson(edit.file, { ...opened, title: "Pierwszy" }, false);
+  await editTranslation(work, "entry:posts/first@pl", { save: true });
+  expect(work.variant(work.describe("entry:posts/first@pl"))?.data).toEqual({ title: "Pierwszy" });
 });

@@ -520,6 +520,23 @@ export async function listEnv(api: ApiClient, target: EnvTarget): Promise<z.infe
   };
 }
 
+/**
+ * Variables AtMyApp sets on every build and preview itself; a value set here
+ * would be replaced, so it is refused instead of reported as set. Keep in sync
+ * with the server's PLATFORM_ENV_NAMES.
+ */
+const PLATFORM_ENV_NAMES = new Set(["ATMYAPP_API_KEY", "ATMYAPP_API_URL", "ATMYAPP_CONTENT_REVISION", "ATMYAPP_CONTENT_BRANCH", "ATMYAPP_STRICT_CONTENT"]);
+
+function assertSettableEnvName(name: string) {
+  if (PLATFORM_ENV_NAMES.has(name.toUpperCase()))
+    throw new CliError("reserved_env", `${name.toUpperCase()} is set by AtMyApp on every build and preview, so a value here would be ignored.`, {
+      exitCode: EXIT.usage,
+      fix: name.toUpperCase() === "ATMYAPP_API_KEY"
+        ? "Builds use the website's key; change it in the website settings, or 'atmyapp keys' for local use."
+        : "Leave it to AtMyApp; set it only in your local .env.",
+    });
+}
+
 export const envChangeSchema = z.object({ target: z.string(), name: z.string(), kind: z.enum(["plain", "secret"]), unchanged: z.boolean() });
 
 /**
@@ -532,6 +549,7 @@ export async function setEnv(api: ApiClient, assignment: string, target: EnvTarg
   if (target.secret) {
     if (assignment.includes("=")) throw new CliError("invalid_options", "With --secret, give only the name; the value lives in 'atmyapp secrets set'.", { exitCode: EXIT.usage });
     const name = secretName(assignment);
+    assertSettableEnvName(name);
     const secret = (await rawSecrets(api)).find((row) => row.name === name);
     if (!secret) throw new CliError("secret_not_found", `No project secret '${name}'.`, { fix: `Create it with 'atmyapp secrets set ${name} --from-stdin'.` });
     if (now.secretIds.includes(secret.id)) return { target: resolved.label, name, kind: "secret" as const, unchanged: true };
@@ -541,9 +559,15 @@ export async function setEnv(api: ApiClient, assignment: string, target: EnvTarg
     await update(api, resolved, { secret_ids: [...now.secretIds, secret.id] });
     return { target: resolved.label, name, kind: "secret" as const, unchanged: false };
   }
-  const match = /^([A-Za-z_][A-Za-z0-9_]{0,127})=([\s\S]*)$/.exec(assignment);
-  if (!match) throw new CliError("invalid_argument", "Write it as NAME=value, or NAME --secret to attach a secret.", { exitCode: EXIT.usage });
-  const [, name, value] = match;
+  const separator = assignment.indexOf("=");
+  if (separator < 0) throw new CliError("invalid_argument", "Write it as NAME=value, or NAME --secret to attach a secret.", { exitCode: EXIT.usage });
+  const name = assignment.slice(0, separator);
+  const value = assignment.slice(separator + 1);
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name))
+    throw new CliError("invalid_argument", `'${name}' is not a valid variable name.`, {
+      exitCode: EXIT.usage, fix: "Use letters, digits and underscores, not starting with a digit (at most 128 characters).",
+    });
+  assertSettableEnvName(name);
   if (now.envOverrides[name] === value) return { target: resolved.label, name, kind: "plain" as const, unchanged: true };
   await update(api, resolved, { env_overrides: { ...now.envOverrides, [name]: value } });
   return { target: resolved.label, name, kind: "plain" as const, unchanged: false };
@@ -666,5 +690,7 @@ export async function connectWebsite(api: ApiClient, input: ConnectInput): Promi
     });
   }
   op.done();
-  return { status: result.status, repository: `${source.owner}/${source.repo}`, settings, steps: result.steps, website: result.website };
+  // Code stored in AtMyApp has no owner; show its name, not "/name".
+  const repository = source.owner ? `${source.owner}/${source.repo}` : source.repo;
+  return { status: result.status, repository, settings, steps: result.steps, website: result.website };
 }

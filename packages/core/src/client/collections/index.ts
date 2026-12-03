@@ -20,6 +20,20 @@ import {
   listLocalEntriesFromAnySource,
 } from "../localFallback";
 
+/** Collection names a schema declares, or null without a usable schema. */
+function schemaCollections(schema: unknown): Set<string> | null {
+  if (!schema || typeof schema !== "object") return null;
+  const definitions =
+    "definitions" in schema && schema.definitions && typeof schema.definitions === "object"
+      ? (schema.definitions as Record<string, unknown>)
+      : (schema as Record<string, unknown>);
+  const names = Object.entries(definitions)
+    .filter(([, definition]) => (definition as { kind?: unknown } | null)?.kind === "collection")
+    .map(([name]) => name);
+  // A schema that declares no collections may simply leave them out.
+  return names.length ? new Set(names) : null;
+}
+
 /**
  * Creates a new CollectionsClient.
  * @param clientOptions The options for the client.
@@ -33,6 +47,18 @@ export const createCollectionsClient = <TSchema = unknown>(
   const errorPolicy = clientOptions.errorPolicy ?? "quiet-empty";
   const shouldThrowErrors = errorPolicy === "throw";
   const timeoutMs = clientOptions.localStorage?.timeoutMs ?? 5000;
+
+  // With a schema the client knows every collection, so a mistyped name is
+  // reported instead of reading as an empty collection.
+  const knownCollections = schemaCollections(clientOptions.schema);
+  const assertKnownCollection = (collection: string) => {
+    if (!knownCollections || knownCollections.has(collection)) return;
+    throw new Error(
+      `AtMyApp collections: "${collection}" is not a collection in your schema. Collections: ${
+        [...knownCollections].join(", ") || "none"
+      }.`
+    );
+  };
 
   const warnQuietFallback = (method: string, collection: string, message: string) => {
     if (!shouldThrowErrors) {
@@ -159,6 +185,7 @@ export const createCollectionsClient = <TSchema = unknown>(
     collection: string,
     options?: CollectionsListOptions
   ): Promise<CollectionsResponseRaw<Row>> {
+    assertKnownCollection(collection);
     // In local mode, only read from local storage
     if (clientMode === "local") {
       return readFromLocalStorage<Row>(collection, options);

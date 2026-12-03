@@ -40,6 +40,11 @@ export interface CliErrorOptions {
   /** HTTP status, when the error came from the server. */
   status?: number;
   details?: Record<string, unknown>;
+  /**
+   * Lines printed under the message without --json, such as the issues or
+   * conflicts that `details` carries for agents.
+   */
+  lines?: string[];
 }
 
 /**
@@ -53,6 +58,7 @@ export class CliError extends Error {
   readonly pointer?: string;
   readonly status?: number;
   readonly details?: Record<string, unknown>;
+  readonly lines?: string[];
 
   constructor(code: string, message: string, options: CliErrorOptions = {}) {
     super(message);
@@ -62,6 +68,7 @@ export class CliError extends Error {
     this.fix = options.fix;
     this.pointer = options.pointer;
     this.status = options.status;
+    this.lines = options.lines;
     // Every exit-6 error says why a person is needed (CliEverywherePlan §4.3.2).
     this.details = this.exitCode === EXIT.confirmation && !options.details?.reason
       ? { ...options.details, reason: "confirmation" }

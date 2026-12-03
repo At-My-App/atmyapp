@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Placement } from "@atmyapp/structure";
+import { assertDraftValid, entryValueIssues } from "./compile";
+import { assertNewEntryId } from "./entryIds";
 import { CliError, EXIT } from "./errors";
 import { editLocalContent, itemKey, record, type WorkingCopy } from "./workingCopy";
 
@@ -13,21 +15,25 @@ export async function editEntry(input: {
   remove?: boolean;
   dryRun?: boolean;
 }) {
-  input.work.schema.collection(input.collection);
+  const definition = input.work.schema.collection(input.collection);
   const creating = input.create || input.entryId === undefined;
-  const entryId = input.entryId ?? randomUUID();
-  if (creating && (!entryId.trim() || entryId === "_new"))
-    throw new CliError("invalid_entry_id", "Use a non-empty entry ID other than the reserved _new directory.", {
-      exitCode: EXIT.usage,
-    });
+  // `entries get --json` and pulled entry files wrap fields as { id, data }.
+  const wrapped = !input.remove && entryWrapper(input.data, "data" in definition.fields);
+  const entryId = input.entryId ?? (creating && wrapped && typeof wrapped.id === "string" ? wrapped.id : randomUUID());
+  if (creating) {
+    if (entryId === "_new")
+      throw new CliError("invalid_entry_id", "'_new' is reserved. Use another entry ID.", { exitCode: EXIT.usage });
+    assertNewEntryId(entryId);
+  }
   const ref = { kind: "entry" as const, name: input.collection, entryId };
   if (input.remove)
     return {
       ...(await editLocalContent({ work: input.work, ref, remove: true, dryRun: input.dryRun })),
       entryId,
+      action: "delete" as const,
       warnings: [],
     };
-  const data = input.data;
+  const data = wrapped ? wrapped.data : input.data;
   if (!record(data))
     throw new CliError("invalid_content", "Entry data must be a JSON object.", { exitCode: EXIT.validation });
   const warnings: Array<{ code: string; message: string }> = [];
@@ -49,12 +55,29 @@ export async function editEntry(input: {
             });
           }
         }
-        return { ...base, ...data };
+        return checked({ ...base, ...data });
       }
-      return data;
+      return checked(data);
     },
   });
-  return { ...edited, entryId, warnings };
+  if (wrapped)
+    warnings.push({ code: "unwrapped_entry", message: "Saved the fields under 'data' of the { id, data } wrapper." });
+  return { ...edited, entryId, action: creating ? ("create" as const) : ("update" as const), warnings };
+
+  /** Refuse values the push would refuse; keep the other issues as warnings. */
+  function checked(value: Record<string, unknown>) {
+    const issues = entryValueIssues(input.work, ref, value);
+    assertDraftValid(issues);
+    for (const issue of issues) warnings.push({ code: issue.code, message: `${issue.ref}${issue.pointer}: ${issue.message}` });
+    return value;
+  }
+}
+
+/** The fields of an `{ id, data }` entry wrapper, when `value` is one. */
+function entryWrapper(value: unknown, hasDataField: boolean): { id?: unknown; data: Record<string, unknown> } | null {
+  if (hasDataField || !record(value) || !record(value.data)) return null;
+  const wrapperKeys = new Set(["id", "data", "created", "updated", "createdAt", "updatedAt"]);
+  return Object.keys(value).every((key) => wrapperKeys.has(key)) ? { id: value.id, data: value.data } : null;
 }
 
 export async function moveEntry(input: {

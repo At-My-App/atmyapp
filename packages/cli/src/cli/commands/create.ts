@@ -8,7 +8,8 @@ import { Logger } from "../logger";
 
 interface CreateCommandOptions {
   template?: ProjectTemplateName;
-  packageManager?: PackageManagerName;
+  /** `--pm`: commander names the value after the flag. */
+  pm?: PackageManagerName;
   install?: boolean;
   git?: boolean;
   force?: boolean;
@@ -44,7 +45,7 @@ export function createCommand(name = "create"): Command {
         await createProject({
           projectName,
           template: options.template,
-          packageManager: options.packageManager,
+          packageManager: options.pm,
           install: options.install,
           git: options.git,
           force: Boolean(options.force),

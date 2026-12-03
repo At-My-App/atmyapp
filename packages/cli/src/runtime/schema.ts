@@ -52,7 +52,22 @@ export class RemoteSchema {
         { fix: "Run 'atmyapp migrate' to upload a valid schema." },
       );
     }
-    this.hash = sha256Hex(stableStringify(raw));
+    // The server stores the schema as a JSON string and normalizes it, so
+    // hash the parsed document rather than the raw response.
+    this.hash = sha256Hex(stableStringify(this.compiled.document));
+  }
+
+  /**
+   * Whether `other` declares the same schema. System configs that only this
+   * schema has are ignored: the platform adds them (website metadata) and
+   * keeps them when a schema file leaves them out.
+   */
+  declares(other: RemoteSchema): boolean {
+    const definitions = { ...this.document.definitions };
+    for (const [name, definition] of Object.entries(definitions)) {
+      if (definition.kind === "system_config" && !(name in other.document.definitions)) delete definitions[name];
+    }
+    return stableStringify({ ...this.document, definitions }) === stableStringify(other.document);
   }
 
   get document(): SchemaDocument {
@@ -122,7 +137,11 @@ export class RemoteSchema {
       kind: definition.kind,
       path: this.storagePath(name),
       description: definition.description ?? null,
-      localizedFields: "fields" in definition ? localizedPointers(definition.fields) : [],
+      // Like the server: only a definition marked translatable has translations,
+      // whatever its fields say (long text fields default to translatable).
+      localizedFields: "fields" in definition && (definition as { localize?: boolean }).localize === true
+        ? localizedPointers(definition.fields)
+        : [],
     }));
   }
 
@@ -180,6 +199,30 @@ function walkFields(fields: Record<string, FieldDefinition>, prefix: string, row
     if (field.kind === "object") walkFields(field.fields, pointer, rows);
     if (field.kind === "array" && field.items.kind === "object") walkFields(field.items.fields, `${pointer}/*`, rows);
   }
+}
+
+/**
+ * Where translation settings don't line up: a definition is translated only
+ * when it is marked `localize: true`, and then only its fields marked
+ * `localize: true` (long text and Markdown fields are marked by default).
+ */
+export function localizationHints(document: SchemaDocument): string[] {
+  if (document.localization?.enabled !== true) return [];
+  const hints: string[] = [];
+  for (const [name, definition] of Object.entries(document.definitions)) {
+    if (!("fields" in definition) || definition.kind === "system_config") continue;
+    const fields = localizedPointers(definition.fields);
+    const marked = (definition as { localize?: boolean }).localize === true;
+    if (!marked && fields.length)
+      hints.push(
+        `${name} has translatable fields (${fields.join(", ")}) but isn't marked localize: true, so it is never translated.`,
+      );
+    if (marked && !fields.length)
+      hints.push(
+        `${name} is marked localize: true but none of its fields are. Add localize: true to the text fields to translate (short strings aren't translatable by default).`,
+      );
+  }
+  return hints;
 }
 
 function localizedPointers(fields: Record<string, FieldDefinition>, prefix = ""): string[] {

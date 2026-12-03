@@ -26,14 +26,17 @@ import { run } from "../helpers/run-command";
 const SCHEMA = defineSchema({
   localization: { enabled: true },
   definitions: {
+    // Translatable definitions: the server translates only these.
     home: defineDocument({
       description: "Homepage",
+      localize: true,
       fields: {
         title: s.shortText({ max: 60 }),
         hero: s.object({ fields: { image: s.image({ optional: true }) } }),
       },
     }),
     posts: defineCollection({
+      localize: true,
       fields: { title: s.shortText(), cover: s.image({ optional: true }), price: s.number(), active: s.boolean() },
     }),
   },
@@ -177,6 +180,17 @@ describe("remote schema", () => {
     expect(schema.resolveDocument("home.json")?.name).toBe("home");
     expect(schema.summaries().find((summary) => summary.name === "posts")?.localizedFields).toEqual(["/title"]);
     expect(schema.collections()).toEqual(["posts"]);
+  });
+
+  it("matches the same schema stored as a JSON string, ignoring platform system configs", () => {
+    const stored = JSON.parse(JSON.stringify(SCHEMA));
+    stored.definitions.websiteMetadata = { kind: "system_config", path: "/system/website.json", fields: { title: { kind: "scalar", scalar: "string" } } };
+    const remote = new RemoteSchema(JSON.stringify(stored));
+    expect(remote.declares(schema)).toBe(true);
+    expect(new RemoteSchema(JSON.stringify(SCHEMA)).hash).toBe(schema.hash);
+    const changed = JSON.parse(JSON.stringify(SCHEMA));
+    changed.definitions.home.description = "Changed";
+    expect(remote.declares(new RemoteSchema(changed))).toBe(false);
   });
 
   it("describes fields for editing", () => {

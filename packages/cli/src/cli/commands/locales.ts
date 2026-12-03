@@ -24,7 +24,7 @@ import { connect, runAction, table, withCommonOptions, type CommonOptions } from
 
 const COLLECTION_LIMIT = 500;
 
-async function collectionRows(api: ApiClient, collection: string, locale: string | null, notes: string[]): Promise<LocaleStatusRow[]> {
+async function collectionRows(api: ApiClient, collection: string, locale: string | null, notes: string[], expected: string[]): Promise<LocaleStatusRow[]> {
   const ids: string[] = [];
   let cursor: string | undefined;
   while (ids.length < COLLECTION_LIMIT) {
@@ -34,15 +34,15 @@ async function collectionRows(api: ApiClient, collection: string, locale: string
     cursor = page.nextCursor;
   }
   if (ids.length >= COLLECTION_LIMIT) notes.push(`Only the first ${COLLECTION_LIMIT} entries of ${collection} were checked.`);
-  return (await mapLimit(ids, 6, (id) => entryLocales(api, collection, id, locale))).flat();
+  return (await mapLimit(ids, 6, (id) => entryLocales(api, collection, id, locale, expected))).flat();
 }
 
-async function allRows(api: ApiClient, schema: RemoteSchema, locale: string | null, notes: string[]) {
+async function allRows(api: ApiClient, schema: RemoteSchema, locale: string | null, notes: string[], expected: string[]) {
   const rows: LocaleStatusRow[] = [];
   for (const summary of schema.summaries()) {
     if (!summary.localizedFields.length) continue;
-    if (summary.kind === "collection") rows.push(...(await collectionRows(api, summary.name, locale, notes)));
-    else if (summary.path) rows.push(...(await storagePathLocales(api, summary.path, summary.kind === "document" ? `doc:${summary.name}` : `file:${summary.path}`, locale)));
+    if (summary.kind === "collection") rows.push(...(await collectionRows(api, summary.name, locale, notes, expected)));
+    else if (summary.path) rows.push(...(await storagePathLocales(api, summary.path, summary.kind === "document" ? `doc:${summary.name}` : `file:${summary.path}`, locale, expected)));
   }
   return rows;
 }
@@ -78,18 +78,19 @@ export function localesCommand(): Command {
           }
           const locale = checkLocale(options.locale ? canonicalLocale(options.locale) : undefined, localization);
           let rows: LocaleStatusRow[];
-          if (!input) rows = await allRows(api, schema, locale, notes);
+          const expected = localization.supportedLocales;
+          if (!input) rows = await allRows(api, schema, locale, notes, expected);
           else {
             const ref = parseRef(input);
-            if (ref.kind === "entry") rows = await entryLocales(api, ref.name, ref.entryId!, locale);
+            if (ref.kind === "entry") rows = await entryLocales(api, ref.name, ref.entryId!, locale, expected);
             else if (ref.kind === "coll") {
               schema.collection(ref.name);
-              rows = await collectionRows(api, ref.name, locale, notes);
+              rows = await collectionRows(api, ref.name, locale, notes, expected);
             } else if (ref.kind === "doc") {
               const document = schema.resolveDocument(ref.name);
               if (!document) throw new CliError("unknown_document", `There is no document '${ref.name}'.`, { exitCode: EXIT.usage });
-              rows = await storagePathLocales(api, document.path, `doc:${document.name}`, locale);
-            } else if (ref.kind === "file") rows = await storagePathLocales(api, ref.name, `file:${ref.name}`, locale);
+              rows = await storagePathLocales(api, document.path, `doc:${document.name}`, locale, expected);
+            } else if (ref.kind === "file") rows = await storagePathLocales(api, ref.name, `file:${ref.name}`, locale, expected);
             else throw new CliError("not_translatable", "Public assets are not translated.", { exitCode: EXIT.usage });
           }
           const only = options.only?.split(",").map((value) => value.trim()).filter(Boolean);

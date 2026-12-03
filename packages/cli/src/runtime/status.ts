@@ -22,6 +22,10 @@ export const statusResultSchema = z.object({
     items: z.array(z.object({
       id: z.string(), name: z.string(), liveReleaseId: z.string().nullable(), publication: z.string().nullable(),
       autoPromote: z.boolean().nullable(),
+      /** Where to open the website: its custom domain, else its AtMyApp address. */
+      url: z.string().nullable(),
+      /** The newest build, when it differs from the live one. */
+      latestBuild: z.object({ id: z.string(), status: z.string() }).nullable(),
     })),
   })),
   domains: part(z.object({
@@ -62,6 +66,10 @@ export async function projectStatus(api: ApiClient): Promise<StatusResult> {
           liveReleaseId: deployment.active_release_id ?? null,
           publication: states.get(deployment.id) ?? null,
           autoPromote: deployment.auto_promote_on_release ?? null,
+          url: deployment.url,
+          latestBuild: deployment.latestRelease && deployment.latestRelease.id !== deployment.active_release_id
+            ? { id: deployment.latestRelease.id, status: deployment.latestRelease.status }
+            : null,
         })),
       };
     }),
@@ -90,11 +98,20 @@ export async function projectStatus(api: ApiClient): Promise<StatusResult> {
 
   const next: StatusResult["next"] = [];
   if (hosting.available && !hosting.items.length) {
-    next.push({ why: "No website is connected yet.", command: "Connect one in the dashboard (Website → Connect); the CLI gets this later." });
+    next.push({
+      why: "No website is live yet.",
+      command: "atmyapp projects website connect --repo <owner/repo|name>, then atmyapp hosting deploy --wait",
+    });
   }
   if (hosting.available) {
-    for (const site of hosting.items.filter((item) => !item.liveReleaseId)) {
-      next.push({ why: `${site.name} has no live release.`, command: `atmyapp hosting deploy --deployment ${site.id} --wait` });
+    for (const site of hosting.items) {
+      if (site.latestBuild?.status === "failed")
+        next.push({
+          why: `The latest build of ${site.name} failed${site.liveReleaseId ? "; the site still shows an older release" : ""}.`,
+          command: `atmyapp hosting logs ${site.latestBuild.id}`,
+        });
+      else if (!site.liveReleaseId)
+        next.push({ why: `${site.name} has no live release.`, command: `atmyapp hosting deploy --deployment ${site.id} --wait` });
     }
   }
   if (domains.available) {

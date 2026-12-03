@@ -2,7 +2,7 @@ import { fileMime, linkedAssetHashes } from "./assetFiles";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { mergeVariantOverlay, type Placement } from "@atmyapp/structure";
+import { createItemKey, mergeVariantOverlay, normalizeContent, type Placement } from "@atmyapp/structure";
 import { checkLocale, isTextual } from "./content";
 import { CliError, EXIT } from "./errors";
 import { contentFingerprint, sha256Hex } from "./fingerprint";
@@ -102,7 +102,9 @@ function readBytes(file: string): Buffer | null {
   try {
     return fs.readFileSync(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    const code = (error as NodeJS.ErrnoException).code;
+    // A name too long for the file system can't have been saved either.
+    if (code === "ENOENT" || code === "ENAMETOOLONG") return null;
     throw error;
   }
 }
@@ -223,7 +225,27 @@ export class WorkingCopy {
     if (!ref.locale) return;
     const file = this.filename(ref, space);
     const bytes = readBytes(file);
-    return bytes ? storedVariant(parseJson(file, bytes.toString("utf8"))) : undefined;
+    if (!bytes) return undefined;
+    const variant = storedVariant(parseJson(file, bytes.toString("utf8")));
+    return space === this.store.published && ref.kind !== "entry" ? this.unwrapPulledVariant(ref, variant) : variant;
+  }
+
+  /**
+   * Copies pulled before the CLI unwrapped them keep the read API's
+   * `{ content }` / `{ raw }` wrapper around a file translation. A document
+   * that declares its own `content` field is left as it is.
+   */
+  private unwrapPulledVariant(ref: SpaceRef, variant: StoredVariant): StoredVariant {
+    const data = variant.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return variant;
+    const keys = Object.keys(data);
+    if (variant.mode === "replace")
+      return keys.length === 1 && keys[0] === "raw" ? { ...variant, data: (data as { raw: unknown }).raw } : variant;
+    const definition = this.schema.definitionForPath(ref.name)?.definition;
+    const declaresContent = !!definition && "fields" in definition && "content" in definition.fields;
+    return keys.length === 1 && keys[0] === "content" && !declaresContent
+      ? { ...variant, data: (data as { content: unknown }).content }
+      : variant;
   }
 
   publishedValue(ref: SpaceRef, effective = false): unknown {
@@ -385,6 +407,24 @@ export function workingState(input: {
   return base.sha256 || base.fingerprint ? "modified" : "new";
 }
 
+/**
+ * What new content starts from: the schema's defaults for a document or entry,
+ * an empty string for a file.
+ */
+export function newValue(work: WorkingCopy, ref: SpaceRef): unknown {
+  if (ref.kind === "file" && !ref.locale) return "";
+  if (ref.locale) return {};
+  const definition = ref.kind === "entry"
+    ? work.schema.definition(ref.name)
+    : ref.kind === "doc" ? work.schema.definitionForPath(ref.name)?.definition : undefined;
+  if (!definition || !("fields" in definition)) return {};
+  return normalizeContent({}, definition, {
+    resourceIdentity: ref.kind === "entry" ? `entry:${ref.name}:${ref.entryId}` : `document:${ref.name}`,
+    createKey: createItemKey,
+    configs: work.schema.compiled.configs,
+  }).value;
+}
+
 export function recordWorkItem(space: SpaceFile, work: WorkingCopy, ref: SpaceRef): SpaceItem {
   const key = itemKey(ref);
   return (space.items[key] ??= { ref, base: work.published(ref), ...(ref.locale ? { locale: ref.locale } : {}) });
@@ -431,7 +471,7 @@ export async function editLocalContent(input: {
     if (input.remove) remove();
     else {
       const previous = existing ? work.value({ ref, file }) : work.publishedValue(ref);
-      const initial = previous ?? (ref.kind === "file" && !ref.locale ? "" : {});
+      const initial = previous ?? newValue(work, ref);
       const value = input.edit ? input.edit(initial) : initial;
       if (value === undefined) remove();
       else if (!input.dryRun) {

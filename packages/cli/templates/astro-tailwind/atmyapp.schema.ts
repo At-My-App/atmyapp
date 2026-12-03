@@ -5,6 +5,8 @@ import {
   s,
 } from "@atmyapp/structure";
 
+// Website settings (name, sharing image, icons) are managed by AtMyApp and
+// kept when this file doesn't list them, so they need no definition here.
 export default defineSchema({
   definitions: {
     siteSettings: defineDocument({

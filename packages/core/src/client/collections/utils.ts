@@ -2,6 +2,8 @@ import { CollectionsListOptions } from "../clientTypes";
 
 export const MAX_LIMIT = 250;
 export const ORDERABLE_COLUMNS = new Set(["id", "created", "updated"]);
+/** A top-level content field the server can order by. */
+export const ORDERABLE_FIELD = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 export const SELECTABLE_COLUMNS = new Set(["id", "data", "created", "updated"]);
 export const FIELD_NAME_REGEX = /^[A-Za-z0-9_]+$/;
 
@@ -22,6 +24,19 @@ export function isValidFieldName(field: string): boolean {
 export function serializePrimitive(value: any): string {
   if (value instanceof Date) return value.toISOString();
   return String(value);
+}
+
+/** Text the server would read as a number, boolean or null rather than a string. */
+const TYPED_TEXT = /^\s*(-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null)\s*$/i;
+
+/**
+ * A filter value the server reads back exactly: strings that would be read as
+ * another type, or that contain list syntax (`,` `(` `)` `"`), are quoted.
+ */
+export function serializeFilterValue(value: any): string {
+  if (typeof value === "string" && (TYPED_TEXT.test(value) || /[,()"]/.test(value) || value !== value.trim()))
+    return JSON.stringify(value);
+  return serializePrimitive(value);
 }
 
 /**
@@ -48,7 +63,9 @@ export function normalizeSelect(select?: CollectionsListOptions["select"]): stri
 export function normalizeOrder(order?: CollectionsListOptions["order"]): string | undefined {
   if (!order) return undefined;
   const [col, dir] = order.split(".");
-  if (!ORDERABLE_COLUMNS.has(col)) return undefined;
+  // id, created, updated, or a top-level field of the entries.
+  if (!ORDERABLE_COLUMNS.has(col) && !ORDERABLE_FIELD.test(col))
+    throw new Error(`AtMyApp collections: cannot order by "${order}". Use a top-level field name, or id, created or updated.`);
   if (!dir) return col;
   if (dir !== "asc" && dir !== "desc") return col; // default asc if omitted
   return `${col}.${dir}`;

@@ -130,6 +130,19 @@ type GeneratedSystemFields<
       : { slug: string }
   : {};
 
+/**
+ * One list item. Object items carry the stable `_key` AtMyApp gives each item
+ * (useful as a render key), unless the list names its own identity field.
+ */
+type ListItemValue<TField extends ArrayFieldDefinition> =
+  CanonicalFieldValue<TField["items"]> extends infer TItem
+    ? TItem extends object
+      ? TField["items"] extends ObjectFieldDefinition | { kind: "union" }
+        ? TItem & (TField extends { identityField: string } ? {} : { _key?: string })
+        : TItem
+      : TItem
+    : never;
+
 type CanonicalFieldValue<TField extends FieldDefinition> = TField extends {
   kind: "order";
 }
@@ -141,7 +154,7 @@ type CanonicalFieldValue<TField extends FieldDefinition> = TField extends {
       : TField extends ObjectFieldDefinition
         ? StructuredObjectValue<TField["fields"]>
         : TField extends ArrayFieldDefinition
-          ? CanonicalFieldValue<TField["items"]>[]
+          ? ListItemValue<TField>[]
           : TField extends AssetFieldDefinition
             ? AssetValue<TField>
             : TField extends ReferenceFieldDefinition
@@ -789,7 +802,11 @@ export type CollectionsListOptions<Format extends CollectionsFormat = "data"> =
       | "created"
       | "updated"
       | Array<"id" | "data" | "created" | "updated">;
-    order?: `${"id" | "created" | "updated"}${"" | ".asc" | ".desc"}`;
+    /** `id`, `created`, `updated` or a top-level field, with `.asc` or `.desc`. */
+    order?:
+      | `${"id" | "created" | "updated"}${"" | ".asc" | ".desc"}`
+      | `${string}.${"asc" | "desc"}`
+      | (string & {});
     range?: [number, number];
     limit?: number;
     offset?: number;

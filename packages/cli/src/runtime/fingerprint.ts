@@ -10,7 +10,7 @@ import { createHash } from "crypto";
  * Keep in sync with ama-shared/src/domain/editBaselines.ts.
  */
 
-const ENTRY_SYSTEM_FIELDS = new Set([
+export const ENTRY_SYSTEM_FIELDS: ReadonlySet<string> = new Set([
   "id",
   "created",
   "updated",

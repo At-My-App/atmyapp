@@ -33,7 +33,11 @@ import {
 type StorageReadableDefinition = DocumentDefinition | FileDefinition;
 type StorageErrorResponse = {
   status?: number;
+  statusText?: string;
   message?: string;
+  /** The storage API's own JSON error body, spread in by the fetch client. */
+  success?: unknown;
+  error?: unknown;
 };
 
 function normalizeRuntimeSchema(
@@ -178,8 +182,29 @@ export const createStorageClient = (
     };
   };
 
-  const getErrorMessage = (error?: StorageErrorResponse | null) =>
-    error?.message ?? "Request failed";
+  const getErrorMessage = (error?: StorageErrorResponse | null) => {
+    const detail =
+      error?.message ??
+      (typeof error?.error === "string" ? error.error : undefined) ??
+      error?.statusText ??
+      "Request failed";
+    return error?.status ? `${detail} (HTTP ${error.status})` : detail;
+  };
+
+  /**
+   * The storage API itself reports that nothing is stored at this path: a
+   * document the schema declares but nobody has published yet. A wrong base
+   * URL answers with a plain-text 404 instead, which stays an error.
+   */
+  const isUnpublished = (error?: StorageErrorResponse | null) =>
+    error?.status === 404 && error.success === false;
+
+  const unpublishedDocument = (path: string, definition: DocumentDefinition) => {
+    console.warn(
+      `AtMyApp storage: "${path}" has not been published yet; using the schema's default values.`
+    );
+    return buildDocumentPlaceholder(definition);
+  };
 
   const fetchPathFromApi = async (
     path: string,
@@ -334,12 +359,16 @@ export const createStorageClient = (
   const getFromPath = async (path: string, options?: StorageGetOptions) => {
     const response = await getRaw(path, options);
     if (response.error) {
+      const definition = resolveSchemaDefinitionByPath(path);
+      if (definition?.kind === "document" && isUnpublished(response.error)) {
+        return unpublishedDocument(path, definition.definition as DocumentDefinition);
+      }
       const placeholder = getDocumentPlaceholderForPath(path);
       if (placeholder !== undefined && !shouldThrowErrors) {
         warnQuietFallback(path, getErrorMessage(response.error));
         return placeholder;
       }
-      throwIfConfigured(getErrorMessage(response.error));
+      throwIfConfigured(`AtMyApp storage: could not read "${path}": ${getErrorMessage(response.error)}`);
     }
     return response.data;
   };
@@ -568,12 +597,18 @@ export const createStorageClient = (
         return response.data;
       }
 
+      if (isUnpublished(response.error)) {
+        return unpublishedDocument(resolvedPath, definition.definition as DocumentDefinition);
+      }
+
       if (!shouldThrowErrors) {
         warnQuietFallback(resolvedPath, getErrorMessage(response.error));
         return buildDocumentPlaceholder(definition.definition as DocumentDefinition);
       }
 
-      throw new Error(getErrorMessage(response.error));
+      throw new Error(
+        `AtMyApp storage: could not read "${resolvedPath}": ${getErrorMessage(response.error)}`
+      );
     }
 
     return {

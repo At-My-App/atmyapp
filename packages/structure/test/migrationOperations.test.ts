@@ -65,6 +65,13 @@ describe("migration planner: changes that depend on stored content", () => {
     ).toEqual([]);
   });
 
+  it("reports a field that stops being required as compatible", () => {
+    const plan = planMigration(schema({ title: text }), schema({ title: { ...text, optional: true } }));
+    expect(plan.changes).toEqual([
+      expect.objectContaining({ kind: "field_requirement_changed", fieldPath: expect.stringContaining("title"), compatibility: "compatible" }),
+    ]);
+  });
+
   it("requires existing content to supply a new required field without a default", () => {
     const plan = planMigration(schema({}), schema({ title: text }));
     expect(plan.changes[0]).toMatchObject({
