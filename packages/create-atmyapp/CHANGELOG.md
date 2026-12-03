@@ -1,5 +1,12 @@
 # create-atmyapp
 
+## 0.2.7
+
+### Patch Changes
+
+- Updated dependencies [72229a4]
+  - @atmyapp/cli@0.9.0
+
 ## 0.2.6
 
 ### Patch Changes
