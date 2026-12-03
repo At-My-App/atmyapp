@@ -1,5 +1,12 @@
 # @atmyapp/astro
 
+## 0.3.1
+
+### Patch Changes
+
+- Updated dependencies [72229a4]
+  - @atmyapp/core@0.8.0
+
 ## 0.3.0
 
 ### Minor Changes
